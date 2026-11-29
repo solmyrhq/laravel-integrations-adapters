@@ -13,6 +13,7 @@
     "type": "library",
     "require": {
         "php": "^8.3",
+        "ext-curl": "*",
         "knplabs/github-api": "^3.16",
         "php-http/guzzle7-adapter": "^1.0",
         "pocketarc/laravel-integrations": "^6.0",

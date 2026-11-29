@@ -4,21 +4,17 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\GitHub\Resources;
 
-use Illuminate\Support\Facades\Http;
-use Integrations\Adapters\Concerns\ValidatesUrls;
 use Integrations\Adapters\GitHub\GitHubResource;
+use Integrations\Adapters\Http\PublicUrlFetcher;
 use Integrations\RequestContext;
 
 use function Safe\parse_url;
 
 class GitHubAssets extends GitHubResource
 {
-    use ValidatesUrls;
-
     public function download(string $url): ?string
     {
         return $this->executeWithErrorHandling(function () use ($url): ?string {
-            self::assertUrlNotPrivate($url);
             $headers = self::isGitHubDomain($url) ? [
                 'Accept' => 'application/octet-stream',
                 'Authorization' => 'Bearer '.$this->token(),
@@ -28,10 +24,7 @@ class GitHubAssets extends GitHubResource
             $result = $this->integration
                 ->at($url)
                 ->get(function (RequestContext $ctx) use ($url, $headers): string {
-                    $response = Http::timeout(120)
-                        ->withHeaders($headers)
-                        ->throw()
-                        ->get($url);
+                    $response = app(PublicUrlFetcher::class)->get($url, $headers);
 
                     $requestId = $response->header('X-GitHub-Request-Id');
                     if ($requestId !== '') {
