@@ -17,7 +17,7 @@ use RuntimeException;
  */
 trait RecordsFetches
 {
-    /** @var list<array{url: string, headers: array<string, list<string>>, curl: array<int, mixed>, allow_redirects: mixed, proxy: mixed, options: array<string, mixed>}> */
+    /** @var list<array{url: string, protocol: string, headers: array<string, list<string>>, curl: array<int, mixed>, allow_redirects: mixed, proxy: mixed, options: array<string, mixed>}> */
     private array $fetches = [];
 
     /**
@@ -86,6 +86,7 @@ trait RecordsFetches
         $curl = $options['curl'] ?? [];
         $this->fetches[] = [
             'url' => $request->url(),
+            'protocol' => $request->toPsrRequest()->getProtocolVersion(),
             'headers' => $request->headers(),
             'curl' => is_array($curl) ? $curl : [],
             'allow_redirects' => $options['allow_redirects'] ?? null,

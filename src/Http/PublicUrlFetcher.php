@@ -22,7 +22,9 @@ use Throwable;
  * body is larger than config('integrations.adapters.max_download_bytes'), or
  * than DEFAULT_MAX_BYTES when that is not a positive integer.
  *
- * Throws if the application's HTTP client options set any cURL options.
+ * Throws if the application's HTTP client options turn off certificate
+ * verification, or set an option, such as 'handler' or 'curl', that is not in
+ * INHERITED_OPTIONS and that the fetcher does not replace with its own value.
  */
 class PublicUrlFetcher
 {
@@ -33,6 +35,18 @@ class PublicUrlFetcher
     private const array REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
     private const array SAFE_HEADERS = ['accept', 'accept-encoding', 'accept-language', 'user-agent'];
+
+    private const array INHERITED_OPTIONS = [
+        'connect_timeout',
+        'crypto_method',
+        'crypto_method_max',
+        'headers',
+        'http_errors',
+        'on_stats',
+        'read_timeout',
+        'verify',
+        'version',
+    ];
 
     public function __construct(private readonly HostResolver $resolver) {}
 
@@ -72,34 +86,50 @@ class PublicUrlFetcher
      */
     private function send(UriInterface $uri, bool $toOrigin, array $headers, int $timeout, int $maxBytes): Response
     {
-        $request = Http::timeout($timeout);
+        $forced = [
+            'timeout' => $timeout,
+            'allow_redirects' => false,
+            'stream' => false,
+            'proxy' => '',
+            'decode_content' => true,
+            'force_ip_resolve' => null,
+            'idn_conversion' => false,
+            'auth' => null,
+            'curl' => $this->pinnedConnection($uri),
+            'sink' => new BoundedSink($maxBytes, (string) $uri),
+            'on_headers' => static fn (ResponseInterface $response) => self::assertDeclaredLength($response, $uri, $maxBytes),
+        ];
 
-        if (($request->getOptions()['curl'] ?? []) !== []) {
-            throw new RuntimeException("Refusing to fetch a URL while the application's HTTP client options set cURL options.");
-        }
+        $request = Http::setHandler(new CurlHandler)->withHeaders($headers)->withOptions($forced);
+        self::assertOnlySafeOptions($request->getOptions(), $forced);
 
         if (! $toOrigin) {
             $request->withRequestMiddleware(self::withSafeHeadersOnly(...));
         }
 
         try {
-            return $request
-                ->setHandler(new CurlHandler)
-                ->withHeaders($headers)
-                ->withOptions([
-                    'allow_redirects' => false,
-                    'stream' => false,
-                    'proxy' => '',
-                    'decode_content' => true,
-                    'force_ip_resolve' => null,
-                    'auth' => null,
-                    'curl' => $this->pinnedConnection($uri),
-                    'sink' => new BoundedSink($maxBytes, (string) $uri),
-                    'on_headers' => static fn (ResponseInterface $response) => self::assertDeclaredLength($response, $uri, $maxBytes),
-                ])
-                ->get((string) $uri);
+            return $request->get((string) $uri);
         } catch (Throwable $e) {
             throw self::findTooLarge($e) ?? $e;
+        }
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $options
+     * @param  array<string, mixed>  $forced
+     */
+    private static function assertOnlySafeOptions(array $options, array $forced): void
+    {
+        foreach ($options as $key => $value) {
+            $isForced = array_key_exists($key, $forced) && $value === $forced[$key];
+
+            if (! $isForced && ! in_array($key, self::INHERITED_OPTIONS, true)) {
+                throw new RuntimeException("Refusing to fetch a URL while the application's HTTP client options set '{$key}'.");
+            }
+        }
+
+        if (($options['verify'] ?? true) === false) {
+            throw new RuntimeException("Refusing to fetch a URL while the application's HTTP client options turn off certificate verification.");
         }
     }
 

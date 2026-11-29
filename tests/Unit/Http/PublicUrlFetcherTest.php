@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Tests\Unit\Http;
 
+use GuzzleHttp\Cookie\CookieJar;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Response as Psr7Response;
 use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\TransferStats;
+use Illuminate\Http\Client\Request;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 use Integrations\Adapters\Http\PublicUrlFetcher;
@@ -12,6 +18,7 @@ use Integrations\Adapters\Tests\Support\LocalHttpServer;
 use Integrations\Adapters\Tests\Support\RecordsFetches;
 use Integrations\Adapters\Tests\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Psr\Http\Message\RequestInterface;
 
 class PublicUrlFetcherTest extends TestCase
 {
@@ -108,10 +115,149 @@ class PublicUrlFetcherTest extends TestCase
 
         $this->assertBlocked(
             fn () => $this->fetcher()->get('https://files.example/a'),
-            "Refusing to fetch a URL while the application's HTTP client options set cURL options.",
+            "Refusing to fetch a URL while the application's HTTP client options set 'curl'.",
         );
 
         $this->assertSame([], $this->fetches);
+    }
+
+    public function test_it_refuses_a_handler_from_the_application(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        $handled = [];
+        Http::globalOptions(['handler' => static function (RequestInterface $request) use (&$handled): PromiseInterface {
+            $handled[] = (string) $request->getUri();
+
+            return Create::promiseFor(new Psr7Response(200, [], 'unpinned'));
+        }]);
+
+        $this->assertBlocked(
+            fn () => $this->fetcher()->get('https://files.example/a'),
+            "Refusing to fetch a URL while the application's HTTP client options set 'handler'.",
+        );
+
+        $this->assertSame([], $handled);
+        $this->assertSame([], $this->fetches);
+    }
+
+    /**
+     * @return array<string, array{string, mixed}>
+     */
+    public static function refusedOptions(): array
+    {
+        return [
+            'client certificate' => ['cert', '/etc/ssl/private/client.pem'],
+            'client key' => ['ssl_key', '/etc/ssl/private/client.key'],
+            'cookie jar' => ['cookies', new CookieJar],
+            'query string' => ['query', ['api_key' => 'secret']],
+            'debug output' => ['debug', true],
+            'base URI' => ['base_uri', 'https://internal.example/'],
+            'stream context' => ['stream_context', ['http' => ['proxy' => 'tcp://127.0.0.1:3128']]],
+            'an option the fetcher does not know' => ['x_tenant', 'acme'],
+        ];
+    }
+
+    #[DataProvider('refusedOptions')]
+    public function test_it_refuses_an_option_that_it_does_not_know_is_safe(string $option, mixed $value): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions([$option => $value]);
+
+        $this->assertBlocked(
+            fn () => $this->fetcher()->get('https://files.example/a'),
+            "Refusing to fetch a URL while the application's HTTP client options set '{$option}'.",
+        );
+
+        $this->assertSame([], $this->fetches);
+    }
+
+    public function test_it_refuses_to_fetch_without_certificate_verification(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions(['verify' => false]);
+
+        $this->assertBlocked(
+            fn () => $this->fetcher()->get('https://files.example/a'),
+            "Refusing to fetch a URL while the application's HTTP client options turn off certificate verification.",
+        );
+
+        $this->assertSame([], $this->fetches);
+    }
+
+    /**
+     * @return array<string, array{string, mixed}>
+     */
+    public static function inheritableOptions(): array
+    {
+        return [
+            'connection timeout' => ['connect_timeout', 3],
+            'read timeout' => ['read_timeout', 30.0],
+            'minimum TLS version' => ['crypto_method', STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT],
+            'maximum TLS version' => ['crypto_method_max', STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT],
+            'exceptions on error statuses' => ['http_errors', true],
+            'certificate verification' => ['verify', true],
+            'CA bundle' => ['verify', '/etc/ssl/certs/ca-certificates.crt'],
+        ];
+    }
+
+    #[DataProvider('inheritableOptions')]
+    public function test_it_keeps_an_option_that_only_tunes_the_connection(string $option, mixed $value): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions([$option => $value]);
+
+        $this->assertSame('ok', $this->fetcher()->get('https://files.example/a')->body());
+
+        $this->assertSame($value, $this->fetches[0]['options'][$option] ?? null);
+    }
+
+    public function test_it_keeps_the_http_version_that_the_application_sets(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions(['version' => '2.0']);
+
+        $this->fetcher()->get('https://files.example/a');
+
+        $this->assertSame('2.0', $this->fetches[0]['protocol']);
+    }
+
+    public function test_it_calls_the_transfer_statistics_callback_from_the_application(): void
+    {
+        $this->serve();
+        $urls = [];
+        Http::globalOptions(['on_stats' => static function (TransferStats $stats) use (&$urls): void {
+            $urls[] = (string) $stats->getEffectiveUri();
+        }]);
+
+        $this->fetcher()->get($this->url('/sized?bytes=5'), timeout: 5);
+
+        $this->assertSame([$this->url('/sized?bytes=5')], $urls);
+    }
+
+    public function test_a_host_application_can_fake_a_download_in_its_own_tests(): void
+    {
+        $this->fakeDns(['files.example' => ['93.184.215.14']]);
+        Http::preventStrayRequests();
+        Http::fake(['files.example/*' => Http::response('faked bytes')]);
+
+        $this->assertSame('faked bytes', $this->fetcher()->get('https://files.example/a')->body());
+
+        Http::assertSent(static fn (Request $request): bool => $request->url() === 'https://files.example/a');
     }
 
     /**
