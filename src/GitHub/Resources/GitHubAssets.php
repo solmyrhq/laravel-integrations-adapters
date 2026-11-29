@@ -4,26 +4,28 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\GitHub\Resources;
 
-use GuzzleHttp\Psr7\Uri;
 use Integrations\Adapters\GitHub\GitHubResource;
+use Integrations\Adapters\Http\CanonicalUrl;
 use Integrations\Adapters\Http\PublicUrlFetcher;
 use Integrations\RequestContext;
+use Psr\Http\Message\UriInterface;
 
 class GitHubAssets extends GitHubResource
 {
     public function download(string $url): ?string
     {
         return $this->executeWithErrorHandling(function () use ($url): ?string {
-            $headers = self::isGitHubOverHttps($url) ? [
-                'Accept' => 'application/octet-stream',
-                'Authorization' => 'Bearer '.$this->token(),
-                'X-GitHub-Api-Version' => '2022-11-28',
-            ] : [];
-
             $result = $this->integration
                 ->at($url)
-                ->get(function (RequestContext $ctx) use ($url, $headers): string {
-                    $response = app(PublicUrlFetcher::class)->get($url, $headers);
+                ->get(function (RequestContext $ctx) use ($url): string {
+                    $uri = CanonicalUrl::parse($url);
+                    $headers = self::isGitHubOverHttps($uri) ? [
+                        'Accept' => 'application/octet-stream',
+                        'Authorization' => 'Bearer '.$this->token(),
+                        'X-GitHub-Api-Version' => '2022-11-28',
+                    ] : [];
+
+                    $response = app(PublicUrlFetcher::class)->get((string) $uri, $headers);
 
                     $requestId = $response->header('X-GitHub-Request-Id');
                     if ($requestId !== '') {
@@ -37,9 +39,8 @@ class GitHubAssets extends GitHubResource
         });
     }
 
-    private static function isGitHubOverHttps(string $url): bool
+    private static function isGitHubOverHttps(UriInterface $uri): bool
     {
-        $uri = new Uri($url);
         if ($uri->getScheme() !== 'https') {
             return false;
         }
