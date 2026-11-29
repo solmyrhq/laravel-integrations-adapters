@@ -8,32 +8,39 @@ use GuzzleHttp\Psr7\Uri;
 use GuzzleHttp\Psr7\UriResolver;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\UriInterface;
 use RuntimeException;
+use Throwable;
 
 /**
  * Fetches a URL that a third party chose, such as an attachment link in an
- * issue. Refuses to connect to an address that is not global, including on
- * each redirect that it follows.
+ * issue. Throws rather than connect to an address that is not global, on the
+ * first request and on each redirect. Throws DownloadTooLarge once the decoded
+ * body is larger than config('integrations.adapters.max_download_bytes'), or
+ * than DEFAULT_MAX_BYTES when that is not a positive integer.
  */
 class PublicUrlFetcher
 {
     public const int MAX_REDIRECTS = 5;
+
+    public const int DEFAULT_MAX_BYTES = 52_428_800;
 
     private const array REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
     public function __construct(private readonly HostResolver $resolver) {}
 
     /**
-     * @param  array<string, string>  $headers  Authorization goes only to the origin of $url, not to a redirect to another origin.
+     * @param  array<string, string>  $headers  Authorization is sent only over HTTPS, and only to the origin of $url.
      */
     public function get(string $url, array $headers = [], int $timeout = 120): Response
     {
         $origin = self::parse($url);
         $uri = $origin;
+        $maxBytes = self::maxBytes();
 
         for ($redirects = 0; $redirects <= self::MAX_REDIRECTS; $redirects++) {
-            $response = $this->send($uri, self::sameOrigin($uri, $origin) ? $headers : self::withoutAuthorization($headers), $timeout);
+            $response = $this->send($uri, self::mayAuthorize($uri, $origin) ? $headers : self::withoutAuthorization($headers), $timeout, $maxBytes);
 
             if (! in_array($response->status(), self::REDIRECT_STATUSES, true)) {
                 return $response->throw();
@@ -53,7 +60,29 @@ class PublicUrlFetcher
     /**
      * @param  array<string, string>  $headers
      */
-    private function send(UriInterface $uri, array $headers, int $timeout): Response
+    private function send(UriInterface $uri, array $headers, int $timeout, int $maxBytes): Response
+    {
+        try {
+            return Http::timeout($timeout)
+                ->withHeaders($headers)
+                ->withOptions([
+                    'allow_redirects' => false,
+                    'proxy' => '',
+                    'decode_content' => true,
+                    'curl' => $this->pinnedConnection($uri),
+                    'sink' => new BoundedSink($maxBytes, (string) $uri),
+                    'on_headers' => static fn (ResponseInterface $response) => self::assertDeclaredLength($response, $uri, $maxBytes),
+                ])
+                ->get((string) $uri);
+        } catch (Throwable $e) {
+            throw self::findTooLarge($e) ?? $e;
+        }
+    }
+
+    /**
+     * @return array<int, mixed>
+     */
+    private function pinnedConnection(UriInterface $uri): array
     {
         $curl = [
             CURLOPT_FRESH_CONNECT => true,
@@ -71,10 +100,34 @@ class PublicUrlFetcher
             $curl[CURLOPT_RESOLVE] = ["{$host}:{$port}:".implode(',', $pinned)];
         }
 
-        return Http::timeout($timeout)
-            ->withHeaders($headers)
-            ->withOptions(['allow_redirects' => false, 'curl' => $curl])
-            ->get((string) $uri);
+        return $curl;
+    }
+
+    private static function maxBytes(): int
+    {
+        $value = config('integrations.adapters.max_download_bytes');
+
+        return is_int($value) && $value >= 1 ? $value : self::DEFAULT_MAX_BYTES;
+    }
+
+    private static function assertDeclaredLength(ResponseInterface $response, UriInterface $uri, int $maxBytes): void
+    {
+        $declared = $response->getHeaderLine('Content-Length');
+
+        if (ctype_digit($declared) && (int) $declared > $maxBytes) {
+            throw new DownloadTooLarge("Response from {$uri} declares {$declared} bytes, more than the download limit of {$maxBytes}.");
+        }
+    }
+
+    private static function findTooLarge(Throwable $e): ?DownloadTooLarge
+    {
+        for ($cause = $e; $cause !== null; $cause = $cause->getPrevious()) {
+            if ($cause instanceof DownloadTooLarge) {
+                return $cause;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -115,11 +168,12 @@ class PublicUrlFetcher
         return is_string($ip) ? $ip : null;
     }
 
-    private static function sameOrigin(UriInterface $a, UriInterface $b): bool
+    private static function mayAuthorize(UriInterface $uri, UriInterface $origin): bool
     {
-        return $a->getScheme() === $b->getScheme()
-            && $a->getHost() === $b->getHost()
-            && $a->getPort() === $b->getPort();
+        return $uri->getScheme() === 'https'
+            && $uri->getScheme() === $origin->getScheme()
+            && $uri->getHost() === $origin->getHost()
+            && $uri->getPort() === $origin->getPort();
     }
 
     /**

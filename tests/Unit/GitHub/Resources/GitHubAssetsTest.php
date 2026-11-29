@@ -133,6 +133,20 @@ class GitHubAssetsTest extends TestCase
         $this->assertSame(['application/octet-stream'], $this->fetches[1]['headers']['Accept']);
     }
 
+    public function test_download_sends_no_token_to_a_plain_http_github_url(): void
+    {
+        $url = 'http://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+
+        $this->fakeFetches(
+            dns: ['github.com' => ['140.82.112.3']],
+            responses: [$url => Http::response('attachment bytes')],
+        );
+
+        $this->assertSame('attachment bytes', $this->createClient()->assets()->download($url));
+
+        $this->assertArrayNotHasKey('Authorization', $this->fetches[0]['headers']);
+    }
+
     public function test_download_sends_no_token_to_a_host_outside_github(): void
     {
         $this->fakeFetches(

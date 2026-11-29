@@ -15,7 +15,7 @@ class GitHubAssets extends GitHubResource
     public function download(string $url): ?string
     {
         return $this->executeWithErrorHandling(function () use ($url): ?string {
-            $headers = self::isGitHubDomain($url) ? [
+            $headers = self::isGitHubOverHttps($url) ? [
                 'Accept' => 'application/octet-stream',
                 'Authorization' => 'Bearer '.$this->token(),
                 'X-GitHub-Api-Version' => '2022-11-28',
@@ -38,9 +38,14 @@ class GitHubAssets extends GitHubResource
         });
     }
 
-    private static function isGitHubDomain(string $url): bool
+    private static function isGitHubOverHttps(string $url): bool
     {
-        $domain = parse_url($url)['host'] ?? '';
+        $parts = parse_url($url);
+        if (($parts['scheme'] ?? '') !== 'https') {
+            return false;
+        }
+
+        $domain = $parts['host'] ?? '';
 
         return $domain === 'github.com'
             || str_ends_with($domain, '.github.com')
