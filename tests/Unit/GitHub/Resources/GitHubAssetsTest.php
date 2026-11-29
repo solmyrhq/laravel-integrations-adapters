@@ -133,6 +133,18 @@ class GitHubAssetsTest extends TestCase
         $this->assertSame(['application/octet-stream'], $this->fetches[1]['headers']['Accept']);
     }
 
+    public function test_download_sends_the_token_to_a_github_url_with_an_upper_case_scheme_and_host(): void
+    {
+        $this->fakeFetches(
+            dns: ['api.github.com' => ['140.82.112.6']],
+            responses: [self::ASSET_URL => Http::response('release bytes')],
+        );
+
+        $this->createClient()->assets()->download('HTTPS://API.GitHub.com/repos/acme/widgets/releases/assets/7');
+
+        $this->assertSame(['Bearer ghp_fake123'], $this->fetches[0]['headers']['Authorization']);
+    }
+
     public function test_download_sends_no_token_to_a_plain_http_github_url(): void
     {
         $url = 'http://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';

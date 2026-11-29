@@ -4,11 +4,10 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\GitHub\Resources;
 
+use GuzzleHttp\Psr7\Uri;
 use Integrations\Adapters\GitHub\GitHubResource;
 use Integrations\Adapters\Http\PublicUrlFetcher;
 use Integrations\RequestContext;
-
-use function Safe\parse_url;
 
 class GitHubAssets extends GitHubResource
 {
@@ -40,12 +39,12 @@ class GitHubAssets extends GitHubResource
 
     private static function isGitHubOverHttps(string $url): bool
     {
-        $parts = parse_url($url);
-        if (($parts['scheme'] ?? '') !== 'https') {
+        $uri = new Uri($url);
+        if ($uri->getScheme() !== 'https') {
             return false;
         }
 
-        $domain = $parts['host'] ?? '';
+        $domain = $uri->getHost();
 
         return $domain === 'github.com'
             || str_ends_with($domain, '.github.com')
