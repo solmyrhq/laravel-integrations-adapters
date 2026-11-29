@@ -6,6 +6,8 @@ namespace Integrations\Adapters;
 
 use Illuminate\Support\ServiceProvider;
 use Integrations\Adapters\GitHub\GitHubProvider;
+use Integrations\Adapters\Http\DnsHostResolver;
+use Integrations\Adapters\Http\HostResolver;
 use Integrations\Adapters\Postmark\PostmarkProvider;
 use Integrations\Adapters\Stripe\StripeProvider;
 use Integrations\Adapters\Zendesk\ZendeskProvider;
@@ -16,6 +18,8 @@ class IntegrationAdaptersServiceProvider extends ServiceProvider
     #[\Override]
     public function register(): void
     {
+        $this->app->bindIf(HostResolver::class, DnsHostResolver::class);
+
         IntegrationManager::registerDefaults([
             'github' => GitHubProvider::class,
             'postmark' => PostmarkProvider::class,

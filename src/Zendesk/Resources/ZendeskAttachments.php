@@ -5,25 +5,20 @@ declare(strict_types=1);
 namespace Integrations\Adapters\Zendesk\Resources;
 
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Http;
-use Integrations\Adapters\Concerns\ValidatesUrls;
+use Integrations\Adapters\Http\PublicUrlFetcher;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentData;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentPageResponse;
 use Integrations\Adapters\Zendesk\ZendeskResource;
 
 class ZendeskAttachments extends ZendeskResource
 {
-    use ValidatesUrls;
-
     public function download(string $url): ?string
     {
         return $this->executeWithErrorHandling(function () use ($url): ?string {
-            self::assertUrlNotPrivate($url);
-
             $result = $this->integration
                 ->at($url)
                 ->get(function () use ($url): string {
-                    return Http::timeout(120)->get($url)->throw()->body();
+                    return app(PublicUrlFetcher::class)->get($url)->body();
                 });
 
             return is_string($result) ? $result : null;

@@ -4,34 +4,28 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\GitHub\Resources;
 
-use Illuminate\Support\Facades\Http;
-use Integrations\Adapters\Concerns\ValidatesUrls;
 use Integrations\Adapters\GitHub\GitHubResource;
+use Integrations\Adapters\Http\CanonicalUrl;
+use Integrations\Adapters\Http\PublicUrlFetcher;
 use Integrations\RequestContext;
-
-use function Safe\parse_url;
+use Psr\Http\Message\UriInterface;
 
 class GitHubAssets extends GitHubResource
 {
-    use ValidatesUrls;
-
     public function download(string $url): ?string
     {
         return $this->executeWithErrorHandling(function () use ($url): ?string {
-            self::assertUrlNotPrivate($url);
-            $headers = self::isGitHubDomain($url) ? [
-                'Accept' => 'application/octet-stream',
-                'Authorization' => 'Bearer '.$this->token(),
-                'X-GitHub-Api-Version' => '2022-11-28',
-            ] : [];
-
             $result = $this->integration
                 ->at($url)
-                ->get(function (RequestContext $ctx) use ($url, $headers): string {
-                    $response = Http::timeout(120)
-                        ->withHeaders($headers)
-                        ->throw()
-                        ->get($url);
+                ->get(function (RequestContext $ctx) use ($url): string {
+                    $uri = CanonicalUrl::parse($url);
+                    $headers = self::isGitHubOverHttps($uri) ? [
+                        'Accept' => 'application/octet-stream',
+                        'Authorization' => 'Bearer '.$this->token(),
+                        'X-GitHub-Api-Version' => '2022-11-28',
+                    ] : [];
+
+                    $response = app(PublicUrlFetcher::class)->get((string) $uri, $headers);
 
                     $requestId = $response->header('X-GitHub-Request-Id');
                     if ($requestId !== '') {
@@ -45,9 +39,13 @@ class GitHubAssets extends GitHubResource
         });
     }
 
-    private static function isGitHubDomain(string $url): bool
+    private static function isGitHubOverHttps(UriInterface $uri): bool
     {
-        $domain = parse_url($url)['host'] ?? '';
+        if ($uri->getScheme() !== 'https') {
+            return false;
+        }
+
+        $domain = $uri->getHost();
 
         return $domain === 'github.com'
             || str_ends_with($domain, '.github.com')
