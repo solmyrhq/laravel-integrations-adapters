@@ -19,6 +19,7 @@
         "pocketarc/laravel-integrations": "^6.0",
         "spatie/laravel-data": "^4.0",
         "stripe/stripe-php": "^22.0",
+        "symfony/polyfill-intl-idn": "^1.18",
         "thecodingmachine/safe": "^3.3",
         "wildbit/postmark-php": "^7.0",
         "zendesk/zendesk_api_client_php": "^4.1"

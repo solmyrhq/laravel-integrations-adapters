@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Http;
 
+use GuzzleHttp\Handler\CurlHandler;
 use GuzzleHttp\Psr7\Uri;
 use GuzzleHttp\Psr7\UriResolver;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\UriInterface;
 use RuntimeException;
@@ -19,6 +21,8 @@ use Throwable;
  * first request and on each redirect. Throws DownloadTooLarge once the decoded
  * body is larger than config('integrations.adapters.max_download_bytes'), or
  * than DEFAULT_MAX_BYTES when that is not a positive integer.
+ *
+ * Throws if the application's HTTP client options set any cURL options.
  */
 class PublicUrlFetcher
 {
@@ -28,19 +32,25 @@ class PublicUrlFetcher
 
     private const array REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
+    private const array SAFE_HEADERS = ['accept', 'accept-encoding', 'accept-language', 'user-agent'];
+
     public function __construct(private readonly HostResolver $resolver) {}
 
     /**
-     * @param  array<string, string>  $headers  Authorization is sent only over HTTPS, and only to the origin of $url.
+     * @param  array<string, string>  $headers  Sent only over HTTPS to the
+     *                                          origin of $url, as are the
+     *                                          application's default headers,
+     *                                          except Accept, Accept-Encoding,
+     *                                          Accept-Language and User-Agent.
      */
     public function get(string $url, array $headers = [], int $timeout = 120): Response
     {
-        $origin = self::parse($url);
+        $origin = CanonicalUrl::parse($url);
         $uri = $origin;
         $maxBytes = self::maxBytes();
 
         for ($redirects = 0; $redirects <= self::MAX_REDIRECTS; $redirects++) {
-            $response = $this->send($uri, self::mayAuthorize($uri, $origin) ? $headers : self::withoutAuthorization($headers), $timeout, $maxBytes);
+            $response = $this->send($uri, self::isOriginOverHttps($uri, $origin), $headers, $timeout, $maxBytes);
 
             if (! in_array($response->status(), self::REDIRECT_STATUSES, true)) {
                 return $response->throw();
@@ -51,7 +61,7 @@ class PublicUrlFetcher
                 throw new RuntimeException("Redirect from {$uri} has no Location header.");
             }
 
-            $uri = self::parse((string) UriResolver::resolve($uri, new Uri($location)));
+            $uri = CanonicalUrl::parse((string) UriResolver::resolve($uri, new Uri($location)));
         }
 
         throw new RuntimeException('Stopped after '.self::MAX_REDIRECTS." redirects from {$url}.");
@@ -60,15 +70,29 @@ class PublicUrlFetcher
     /**
      * @param  array<string, string>  $headers
      */
-    private function send(UriInterface $uri, array $headers, int $timeout, int $maxBytes): Response
+    private function send(UriInterface $uri, bool $toOrigin, array $headers, int $timeout, int $maxBytes): Response
     {
+        $request = Http::timeout($timeout);
+
+        if (($request->getOptions()['curl'] ?? []) !== []) {
+            throw new RuntimeException("Refusing to fetch a URL while the application's HTTP client options set cURL options.");
+        }
+
+        if (! $toOrigin) {
+            $request->withRequestMiddleware(self::withSafeHeadersOnly(...));
+        }
+
         try {
-            return Http::timeout($timeout)
+            return $request
+                ->setHandler(new CurlHandler)
                 ->withHeaders($headers)
                 ->withOptions([
                     'allow_redirects' => false,
+                    'stream' => false,
                     'proxy' => '',
                     'decode_content' => true,
+                    'force_ip_resolve' => null,
+                    'auth' => null,
                     'curl' => $this->pinnedConnection($uri),
                     'sink' => new BoundedSink($maxBytes, (string) $uri),
                     'on_headers' => static fn (ResponseInterface $response) => self::assertDeclaredLength($response, $uri, $maxBytes),
@@ -146,21 +170,6 @@ class PublicUrlFetcher
         }
     }
 
-    private static function parse(string $url): UriInterface
-    {
-        $uri = new Uri($url);
-
-        if (! in_array($uri->getScheme(), ['http', 'https'], true)) {
-            throw new RuntimeException("Refusing to fetch a URL with the scheme '{$uri->getScheme()}'.");
-        }
-
-        if ($uri->getHost() === '') {
-            throw new RuntimeException('Cannot parse host from URL.');
-        }
-
-        return $uri;
-    }
-
     private static function literalIp(string $host): ?string
     {
         $ip = filter_var(trim($host, '[]'), FILTER_VALIDATE_IP);
@@ -168,7 +177,7 @@ class PublicUrlFetcher
         return is_string($ip) ? $ip : null;
     }
 
-    private static function mayAuthorize(UriInterface $uri, UriInterface $origin): bool
+    private static function isOriginOverHttps(UriInterface $uri, UriInterface $origin): bool
     {
         return $uri->getScheme() === 'https'
             && $uri->getScheme() === $origin->getScheme()
@@ -176,16 +185,14 @@ class PublicUrlFetcher
             && $uri->getPort() === $origin->getPort();
     }
 
-    /**
-     * @param  array<string, string>  $headers
-     * @return array<string, string>
-     */
-    private static function withoutAuthorization(array $headers): array
+    private static function withSafeHeadersOnly(RequestInterface $request): RequestInterface
     {
-        return array_filter(
-            $headers,
-            static fn (string $name): bool => strcasecmp($name, 'Authorization') !== 0,
-            ARRAY_FILTER_USE_KEY,
-        );
+        foreach (array_keys($request->getHeaders()) as $name) {
+            if (! in_array(mb_strtolower((string) $name), self::SAFE_HEADERS, true)) {
+                $request = $request->withoutHeader((string) $name);
+            }
+        }
+
+        return $request->withHeader('Host', $request->getUri()->getAuthority());
     }
 }

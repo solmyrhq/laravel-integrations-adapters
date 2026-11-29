@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Tests\Support;
 
-use GuzzleHttp\Handler\CurlHandler;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Integrations\Adapters\Http\HostResolver;
+use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 
 /**
@@ -17,7 +17,7 @@ use RuntimeException;
  */
 trait RecordsFetches
 {
-    /** @var list<array{url: string, headers: array<string, list<string>>, curl: array<int, mixed>, allow_redirects: mixed, proxy: mixed}> */
+    /** @var list<array{url: string, headers: array<string, list<string>>, curl: array<int, mixed>, allow_redirects: mixed, proxy: mixed, options: array<string, mixed>}> */
     private array $fetches = [];
 
     /**
@@ -38,8 +38,9 @@ trait RecordsFetches
     }
 
     /**
-     * Sends each request through Guzzle's real cURL handler, with the
-     * fetcher's CURLOPT_RESOLVE pin pointed at $server on 127.0.0.1.
+     * Fakes DNS with $dns and repoints the fetcher's CURLOPT_RESOLVE pin at
+     * $server on 127.0.0.1. Records each request in $fetches with its headers
+     * from before the fetcher dropped any.
      *
      * @param  array<string, list<string>>  $dns
      */
@@ -47,19 +48,20 @@ trait RecordsFetches
     {
         $resolver = $this->fakeDns($dns);
 
-        Http::fake(function (Request $request, array $options) use ($server): PromiseInterface {
-            $this->recordFetch($request, $options);
+        Http::globalMiddleware(fn (callable $handler): callable => function (RequestInterface $request, array $options) use ($handler, $server): PromiseInterface {
+            $this->recordFetch(new Request($request), $options);
 
-            $host = $request->toPsrRequest()->getUri()->getHost();
+            $host = $request->getUri()->getHost();
             $curl = is_array($options['curl'] ?? null) ? $options['curl'] : [];
-            if (! array_key_exists(CURLOPT_RESOLVE, $curl)) {
-                throw new RuntimeException("The fetcher did not pin {$host}.");
+            $pin = $curl[CURLOPT_RESOLVE] ?? null;
+            if (! is_array($pin) || count($pin) !== 1 || ! str_starts_with((string) $pin[0], "{$host}:{$server->port}:")) {
+                throw new RuntimeException("The fetcher did not pin {$host}:{$server->port}.");
             }
 
             $curl[CURLOPT_RESOLVE] = ["{$host}:{$server->port}:127.0.0.1"];
             $options['curl'] = $curl;
 
-            return (new CurlHandler)($request->toPsrRequest(), $options);
+            return $handler($request, $options);
         });
 
         return $resolver;
@@ -88,6 +90,7 @@ trait RecordsFetches
             'curl' => is_array($curl) ? $curl : [],
             'allow_redirects' => $options['allow_redirects'] ?? null,
             'proxy' => $options['proxy'] ?? null,
+            'options' => $options,
         ];
     }
 

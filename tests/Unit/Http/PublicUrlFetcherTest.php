@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Tests\Unit\Http;
 
+use GuzzleHttp\Psr7\Uri;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 use Integrations\Adapters\Http\PublicUrlFetcher;
@@ -74,6 +75,84 @@ class PublicUrlFetcherTest extends TestCase
         Http::globalOptions(['proxy' => 'http://127.0.0.1:'.LocalHttpServer::freePort()]);
 
         $this->assertSame('xxxxx', $this->fetcher()->get($this->url('/sized?bytes=5'), timeout: 5)->body());
+    }
+
+    public function test_it_uses_the_pinned_connection_when_the_application_turns_on_streaming(): void
+    {
+        $this->serve();
+        Http::globalOptions(['stream' => true]);
+
+        $this->assertSame('xxxxx', $this->fetcher()->get($this->url('/sized?bytes=5'), timeout: 5)->body());
+    }
+
+    public function test_it_limits_the_body_when_the_application_turns_on_streaming(): void
+    {
+        config(['integrations.adapters.max_download_bytes' => 1000]);
+        $this->serve();
+        Http::globalOptions(['stream' => true]);
+        $url = $this->url('/endless');
+
+        $this->assertBlocked(
+            fn () => $this->fetcher()->get($url, timeout: 5),
+            "Response from {$url} is larger than the download limit of 1000 bytes.",
+        );
+    }
+
+    public function test_it_refuses_curl_options_from_the_application(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions(['curl' => [CURLOPT_CONNECT_TO => ['::127.0.0.1:']]]);
+
+        $this->assertBlocked(
+            fn () => $this->fetcher()->get('https://files.example/a'),
+            "Refusing to fetch a URL while the application's HTTP client options set cURL options.",
+        );
+
+        $this->assertSame([], $this->fetches);
+    }
+
+    /**
+     * @return array<string, array{string, mixed, mixed}>
+     */
+    public static function inheritedOptions(): array
+    {
+        return [
+            'streaming' => ['stream', true, false],
+            'redirects' => ['allow_redirects', ['max' => 10], false],
+            'decoding off' => ['decode_content', false, true],
+            'IP version' => ['force_ip_resolve', 'v6', null],
+            'credentials' => ['auth', ['user', 'secret', 'digest'], null],
+        ];
+    }
+
+    #[DataProvider('inheritedOptions')]
+    public function test_it_overrides_an_option_that_the_application_sets(string $option, mixed $inherited, mixed $sent): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions([$option => $inherited]);
+
+        $this->fetcher()->get('https://files.example/a');
+
+        $this->assertSame($sent, $this->fetches[0]['options'][$option] ?? null);
+    }
+
+    public function test_it_sends_no_digest_credentials_from_the_application(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+        Http::globalOptions(['auth' => ['user', 'secret', 'digest']]);
+
+        $this->fetcher()->get('https://files.example/a');
+
+        $this->assertArrayNotHasKey(CURLOPT_USERPWD, $this->fetches[0]['curl']);
     }
 
     /**
@@ -181,6 +260,95 @@ class PublicUrlFetcherTest extends TestCase
         $this->assertSame(['text/plain'], $this->fetches[0]['headers']['Accept']);
     }
 
+    public function test_it_sends_other_caller_headers_only_to_the_first_origin(): void
+    {
+        $this->fakeFetches(
+            dns: [
+                'files.example' => ['93.184.215.14'],
+                'cdn.example' => ['93.184.215.15'],
+            ],
+            responses: [
+                'https://files.example/a' => Http::response('', 302, ['Location' => 'https://cdn.example/b']),
+                'https://cdn.example/b' => Http::response('ok'),
+            ],
+        );
+
+        $this->fetcher()->get('https://files.example/a', [
+            'X-Api-Key' => 'secret',
+            'Accept' => 'text/plain',
+            'Accept-Language' => 'pt-PT',
+            'User-Agent' => 'Fetcher/1.0',
+        ]);
+
+        $this->assertSame(['secret'], $this->fetches[0]['headers']['X-Api-Key']);
+        $this->assertArrayNotHasKey('X-Api-Key', $this->fetches[1]['headers']);
+        $this->assertSame(['text/plain'], $this->fetches[1]['headers']['Accept']);
+        $this->assertSame(['pt-PT'], $this->fetches[1]['headers']['Accept-Language']);
+        $this->assertSame(['Fetcher/1.0'], $this->fetches[1]['headers']['User-Agent']);
+    }
+
+    public function test_it_sends_the_host_of_each_redirect_target_instead_of_the_caller_host_header(): void
+    {
+        $this->fakeFetches(
+            dns: [
+                'files.example' => ['93.184.215.14'],
+                'cdn.example' => ['93.184.215.15'],
+            ],
+            responses: [
+                'https://files.example/a' => Http::response('', 302, ['Location' => 'https://cdn.example/b']),
+                'https://cdn.example/b' => Http::response('ok'),
+            ],
+        );
+
+        $this->fetcher()->get('https://files.example/a', ['Host' => 'files.example']);
+
+        $this->assertSame(['cdn.example'], $this->fetches[1]['headers']['Host']);
+    }
+
+    public function test_it_never_sends_other_caller_headers_over_plain_http(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['http://files.example/a' => Http::response('ok')],
+        );
+
+        $this->fetcher()->get('http://files.example/a', ['X-Api-Key' => 'secret']);
+
+        $this->assertArrayNotHasKey('X-Api-Key', $this->fetches[0]['headers']);
+    }
+
+    public function test_it_sends_headers_from_the_application_only_to_the_first_origin(): void
+    {
+        $this->fakeFetches(
+            dns: [
+                'files.example' => ['93.184.215.14'],
+                'cdn.example' => ['93.184.215.15'],
+            ],
+            responses: [
+                'https://files.example/a' => Http::response('', 302, ['Location' => 'https://cdn.example/b']),
+                'https://cdn.example/b' => Http::response('ok'),
+            ],
+        );
+        Http::globalOptions(['headers' => ['X-Api-Key' => 'secret']]);
+
+        $this->fetcher()->get('https://files.example/a');
+
+        $this->assertSame(['secret'], $this->fetches[0]['headers']['X-Api-Key']);
+        $this->assertArrayNotHasKey('X-Api-Key', $this->fetches[1]['headers']);
+    }
+
+    public function test_it_sends_authorization_to_an_https_url_with_an_upper_case_scheme(): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14']],
+            responses: ['https://files.example/a' => Http::response('ok')],
+        );
+
+        $this->fetcher()->get('HTTPS://files.example/a', ['Authorization' => 'Bearer secret']);
+
+        $this->assertSame(['Bearer secret'], $this->fetches[0]['headers']['Authorization']);
+    }
+
     public function test_it_drops_authorization_when_https_redirects_to_http_on_the_same_host(): void
     {
         $this->fakeFetches(
@@ -242,6 +410,73 @@ class PublicUrlFetcherTest extends TestCase
             fn () => $this->fetcher()->get('https://missing.example/a'),
             'Cannot resolve hostname: missing.example',
         );
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function hostsThatCurlReadsDifferently(): array
+    {
+        $notAHost = 'Refusing to fetch a URL whose host is not a hostname or an IP address: ';
+        $credentials = 'Refusing to fetch a URL with a user name or password in it.';
+
+        return [
+            'percent-encoded dot' => ['http://foo%2ebar.attacker.example/a', 'foo%2ebar.attacker.example', $notAHost.'foo%2ebar.attacker.example'],
+            'percent-encoded letter' => ['http://loc%61lhost/a', 'loc%61lhost', $notAHost.'loc%61lhost'],
+            'decimal IPv4' => ['http://2130706433/a', '2130706433', $notAHost.'2130706433'],
+            'hexadecimal IPv4' => ['http://0x7f.1/a', '0x7f.1', $notAHost.'0x7f.1'],
+            'octal IPv4' => ['http://0177.0.0.1/a', '0177.0.0.1', $notAHost.'0177.0.0.1'],
+            'shortened IPv4' => ['http://127.1/a', '127.1', $notAHost.'127.1'],
+            'IPv6 zone ID' => ['http://[fe80::1%25eth0]/a', '[fe80::1%eth0]', $notAHost.'[fe80::1%eth0]'],
+            'invalid punycode' => ['http://xn--a.example/a', 'xn--a.example', $notAHost.'xn--a.example'],
+            'user name' => ['http://user@files.example/a', 'files.example', $credentials],
+            'backslash before the user name separator' => ['http://evil.example\@files.example/a', 'files.example', $credentials],
+        ];
+    }
+
+    #[DataProvider('hostsThatCurlReadsDifferently')]
+    public function test_it_refuses_a_redirect_to_a_host_that_curl_reads_differently(string $location, string $parsedHost, string $message): void
+    {
+        $this->fakeFetches(
+            dns: [
+                'files.example' => ['93.184.215.14'],
+                $parsedHost => ['93.184.215.15'],
+            ],
+            responses: [
+                'https://files.example/a' => Http::response('', 302, ['Location' => $location]),
+                (string) new Uri($location) => Http::response('internal page'),
+            ],
+        );
+
+        $this->assertBlocked(fn () => $this->fetcher()->get('https://files.example/a'), $message);
+
+        $this->assertSame(['https://files.example/a'], array_column($this->fetches, 'url'));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function hostsWithACanonicalForm(): array
+    {
+        return [
+            'upper case and a trailing dot' => ['https://FILES.Example./a', 'https://files.example/a', 'files.example'],
+            'internationalized' => ['https://bücher.example/a', 'https://xn--bcher-kva.example/a', 'xn--bcher-kva.example'],
+        ];
+    }
+
+    #[DataProvider('hostsWithACanonicalForm')]
+    public function test_it_checks_pins_and_requests_the_canonical_form_of_the_host(string $url, string $requested, string $host): void
+    {
+        $resolver = $this->fakeFetches(
+            dns: [$host => ['93.184.215.14']],
+            responses: [$requested => Http::response('ok')],
+        );
+
+        $this->fetcher()->get($url);
+
+        $this->assertSame([$host], $resolver->lookups);
+        $this->assertSame([$requested], array_column($this->fetches, 'url'));
+        $this->assertSame(["{$host}:443:93.184.215.14"], $this->fetches[0]['curl'][CURLOPT_RESOLVE]);
     }
 
     public function test_it_resolves_a_relative_redirect_against_the_current_url(): void
