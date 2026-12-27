@@ -145,23 +145,50 @@ class PublicUrlFetcher
 
         $host = $uri->getHost();
         $literal = self::literalIp($host);
-        $addresses = $literal !== null ? [$literal] : $this->resolver->resolve($host);
+
+        if ($literal === null) {
+            $addresses = $this->resolver->resolve($host);
+        } else {
+            $addresses = [$literal];
+        }
+
         self::assertPublic($host, $addresses);
 
         if ($literal === null) {
-            $port = $uri->getPort() ?? ($uri->getScheme() === 'https' ? 443 : 80);
-            $pinned = array_map(static fn (string $ip): string => str_contains($ip, ':') ? "[{$ip}]" : $ip, $addresses);
+            $port = $uri->getPort() ?? self::defaultPort($uri);
+            $pinned = array_map(self::bracketIpv6(...), $addresses);
             $curl[CURLOPT_RESOLVE] = ["{$host}:{$port}:".implode(',', $pinned)];
         }
 
         return $curl;
     }
 
+    private static function defaultPort(UriInterface $uri): int
+    {
+        return match ($uri->getScheme()) {
+            'https' => 443,
+            default => 80,
+        };
+    }
+
+    private static function bracketIpv6(string $ip): string
+    {
+        if (str_contains($ip, ':')) {
+            return "[{$ip}]";
+        }
+
+        return $ip;
+    }
+
     private static function maxBytes(): int
     {
         $value = config('integrations.adapters.max_download_bytes');
 
-        return is_int($value) && $value >= 1 ? $value : self::DEFAULT_MAX_BYTES;
+        if (is_int($value) && $value >= 1) {
+            return $value;
+        }
+
+        return self::DEFAULT_MAX_BYTES;
     }
 
     private static function assertDeclaredLength(ResponseInterface $response, UriInterface $uri, int $maxBytes): void
@@ -204,7 +231,11 @@ class PublicUrlFetcher
     {
         $ip = filter_var(trim($host, '[]'), FILTER_VALIDATE_IP);
 
-        return is_string($ip) ? $ip : null;
+        if (! is_string($ip)) {
+            return null;
+        }
+
+        return $ip;
     }
 
     private static function isOriginOverHttps(UriInterface $uri, UriInterface $origin): bool

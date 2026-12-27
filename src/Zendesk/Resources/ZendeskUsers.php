@@ -23,9 +23,8 @@ class ZendeskUsers extends ZendeskResource
                 ->as(ZendeskUserData::class)
                 ->get(function (): ?stdClass {
                     $response = $this->sdk()->users()->me();
-                    $user = $response->user ?? null;
 
-                    return $user instanceof stdClass ? $user : null;
+                    return self::objectOrNull($response->user ?? null);
                 });
         });
 
@@ -47,9 +46,8 @@ class ZendeskUsers extends ZendeskResource
                 ->as(ZendeskUserData::class)
                 ->get(function () use ($userId): ?stdClass {
                     $response = $this->sdk()->users()->find($userId);
-                    $user = $response->user ?? null;
 
-                    return $user instanceof stdClass ? $user : null;
+                    return self::objectOrNull($response->user ?? null);
                 });
         });
     }
@@ -68,10 +66,10 @@ class ZendeskUsers extends ZendeskResource
         /** @var Collection<int, ZendeskUserData> $users */
         $users = new Collection;
 
-        $this->executeWithErrorHandling(function () use ($callback, &$users): void {
+        $this->executeWithErrorHandling(function () use ($callback, $users): void {
             $this->integration
                 ->at('users.json')
-                ->get(function () use ($callback, &$users): void {
+                ->get(function () use ($callback, $users): void {
                     $this->collectUsers($this->sdk()->users()->iterator(), $users, $callback);
                 });
         });
@@ -99,5 +97,14 @@ class ZendeskUsers extends ZendeskResource
 
             $users->push($data);
         }
+    }
+
+    private static function objectOrNull(mixed $value): ?stdClass
+    {
+        if (! $value instanceof stdClass) {
+            return null;
+        }
+
+        return $value;
     }
 }

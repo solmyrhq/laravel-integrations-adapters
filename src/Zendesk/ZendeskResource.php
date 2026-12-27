@@ -34,8 +34,10 @@ abstract class ZendeskResource
      */
     protected static function decodeSdkResponse(mixed $response): mixed
     {
-        return $response instanceof stdClass
-            ? json_decode(json_encode($response, JSON_THROW_ON_ERROR), true)
-            : $response;
+        if (! $response instanceof stdClass) {
+            return $response;
+        }
+
+        return json_decode(json_encode($response, JSON_THROW_ON_ERROR), true);
     }
 }

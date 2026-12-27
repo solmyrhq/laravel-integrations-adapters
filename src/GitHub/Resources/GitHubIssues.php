@@ -60,10 +60,14 @@ class GitHubIssues extends GitHubResource
         } catch (\Throwable $e) {
             if (str_contains($e->getMessage(), 'permission to create labels') && $labels !== []) {
                 $labelList = implode(', ', array_map(fn (string $l): string => "\"{$l}\"", $labels));
-                $code = $e->getCode();
+                $code = 0;
+                if (is_int($e->getCode())) {
+                    $code = $e->getCode();
+                }
+
                 throw new RuntimeException(
                     $e->getMessage()." Labels requested: [{$labelList}]",
-                    is_int($code) ? $code : 0,
+                    $code,
                     $e
                 );
             }

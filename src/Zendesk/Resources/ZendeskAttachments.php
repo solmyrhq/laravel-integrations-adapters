@@ -21,7 +21,11 @@ class ZendeskAttachments extends ZendeskResource
                     return app(PublicUrlFetcher::class)->get($url)->body();
                 });
 
-            return is_string($result) ? $result : null;
+            if (! is_string($result)) {
+                return null;
+            }
+
+            return $result;
         });
     }
 
@@ -42,7 +46,11 @@ class ZendeskAttachments extends ZendeskResource
                     return $url;
                 }
 
-                $cursor = $response->meta->has_more ? $response->meta->after_cursor : null;
+                $cursor = null;
+                if ($response->meta->has_more) {
+                    $cursor = $response->meta->after_cursor;
+                }
+
                 $params['page[after]'] = $cursor;
             } while ($cursor !== null);
 

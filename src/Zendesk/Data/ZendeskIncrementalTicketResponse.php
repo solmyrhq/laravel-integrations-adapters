@@ -33,8 +33,11 @@ class ZendeskIncrementalTicketResponse extends Data
 
         parse_str(parse_url($this->next_page)['query'] ?? '', $queryParams);
 
-        return array_key_exists('start_time', $queryParams) && is_numeric($queryParams['start_time'])
-            ? (int) $queryParams['start_time']
-            : null;
+        $startTime = $queryParams['start_time'] ?? null;
+        if (! is_numeric($startTime)) {
+            return null;
+        }
+
+        return (int) $startTime;
     }
 }

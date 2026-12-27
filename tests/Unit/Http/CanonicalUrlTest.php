@@ -26,6 +26,8 @@ class CanonicalUrlTest extends TestCase
             'IPv6 literal' => ['http://[2606:2800:220:1::]/a', 'http://[2606:2800:220:1::]/a'],
             'IPv6 literal in full' => ['http://[2606:2800:0220:0001:0000:0000:0000:0000]/a', 'http://[2606:2800:220:1::]/a'],
             'default port' => ['https://files.example:443/a', 'https://files.example/a'],
+            'IPv4 literal with a trailing dot' => ['http://93.184.215.14./a', 'http://93.184.215.14/a'],
+            'numeric label that is not the last' => ['http://123.example/a', 'http://123.example/a'],
         ];
     }
 
@@ -51,6 +53,10 @@ class CanonicalUrlTest extends TestCase
             'IPv4 with five parts' => ['http://1.2.3.4.5/a'],
             'IPv6 zone ID' => ['http://[fe80::1%25eth0]/a'],
             'disallowed code point' => ["http://\u{FFFD}.example/a"],
+            'empty IPv6 literal' => ['http://[]/a'],
+            'IPv4 literal in IPv6 brackets' => ['http://[93.184.215.14]/a'],
+            'hexadecimal prefix without digits' => ['http://0x/a'],
+            'IPv4 with a part over 255' => ['http://93.184.215.256/a'],
         ];
     }
 

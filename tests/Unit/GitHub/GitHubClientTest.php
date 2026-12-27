@@ -6,6 +6,7 @@ namespace Integrations\Adapters\Tests\Unit\GitHub;
 
 use Github\AuthMethod;
 use Github\Client as GithubSdkClient;
+use Github\Exception\RuntimeException;
 use Github\HttpClient\Builder;
 use GuzzleHttp\Psr7\Response;
 use Http\Mock\Client as MockHttpClient;
@@ -265,6 +266,69 @@ class GitHubClientTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
 
         $client->issues()->update(42);
+    }
+
+    public function test_create_issue_names_the_labels_when_github_refuses_to_create_them(): void
+    {
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse($this->jsonResponse(['message' => 'You do not have permission to create labels on this repository.'], 403));
+
+        $client = $this->createClient($mockHttp);
+
+        try {
+            $client->issues()->create('Test issue', 'Body text', ['bug', 'urgent']);
+        } catch (RuntimeException $e) {
+            $this->assertStringEndsWith(' Labels requested: ["bug", "urgent"]', $e->getMessage());
+            $this->assertSame(403, $e->getCode());
+
+            return;
+        }
+
+        $this->fail('The issue was created.');
+    }
+
+    public function test_the_authenticated_user_must_be_an_object(): void
+    {
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse(new Response(200, ['Content-Type' => 'text/html'], '<html></html>'));
+
+        $client = $this->createClient($mockHttp);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Expected an array from GitHub GET /user, got string.');
+
+        $client->users()->authenticated();
+    }
+
+    public function test_issue_data_accepts_an_issue_without_a_body(): void
+    {
+        $issue = $this->fakeIssue();
+        $issue['body'] = null;
+        unset($issue['body_html']);
+
+        $data = GitHubIssueData::from($issue);
+
+        $this->assertNull($data->body);
+        $this->assertCount(0, $data->attachments);
+    }
+
+    public function test_issue_data_extracts_the_attachments_from_the_html_body(): void
+    {
+        $issue = $this->fakeIssue();
+        $issue['body_html'] = '<img src="https://files.example/a.png" alt="Diagram">';
+
+        $data = GitHubIssueData::from($issue);
+
+        $this->assertSame('Body text', $data->body);
+        $this->assertSame('https://files.example/a.png', $data->attachments->first()?->plain_url);
+    }
+
+    public function test_comment_data_turns_a_missing_body_into_an_empty_string(): void
+    {
+        $prepared = GitHubCommentData::prepareForPipeline(['id' => 200, 'body' => null]);
+
+        $this->assertSame('', $prepared['body']);
+        $this->assertSame([], $prepared['attachments']);
     }
 
     public function test_add_comment_returns_comment_data(): void

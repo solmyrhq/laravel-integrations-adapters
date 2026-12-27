@@ -42,6 +42,21 @@ class StripeResourceTest extends TestCase
         $this->assertSame('req_success_123', $ctx->providerRequestId());
     }
 
+    public function test_call_stripe_records_no_request_id_when_the_header_is_missing_or_empty(): void
+    {
+        $resource = $this->makeResource();
+
+        foreach ([[], ['Request-Id' => '']] as $headers) {
+            $ctx = new RequestContext;
+            $charge = new Charge;
+            $charge->setLastResponse(new ApiResponse('', 200, new CaseInsensitiveArray($headers), []));
+
+            $resource->callStripeForTest($ctx, fn (): Charge => $charge);
+
+            $this->assertNull($ctx->providerRequestId());
+        }
+    }
+
     public function test_call_stripe_records_request_id_from_api_error_and_rethrows(): void
     {
         $resource = $this->makeResource();

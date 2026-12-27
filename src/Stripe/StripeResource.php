@@ -168,7 +168,11 @@ abstract class StripeResource
 
         $value = $headers[$name] ?? null;
 
-        return is_string($value) && $value !== '' ? $value : null;
+        if (! is_string($value) || $value === '') {
+            return null;
+        }
+
+        return $value;
     }
 
     /**

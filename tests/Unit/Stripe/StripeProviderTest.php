@@ -109,6 +109,14 @@ class StripeProviderTest extends TestCase
         $this->assertNull($provider->classifyFailure(new RuntimeException('mystery')));
     }
 
+    public function test_a_stripe_error_without_an_http_status_is_an_unknown_failure(): void
+    {
+        $this->assertSame(
+            FailureClass::Unknown,
+            (new StripeProvider)->classifyFailure(InvalidRequestException::factory('no status')),
+        );
+    }
+
     public function test_name(): void
     {
         $this->assertSame('Stripe', (new StripeProvider)->name());

@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Tests\Unit\Zendesk\Resources;
 
+use GuzzleHttp\Client as GuzzleClient;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Support\Facades\Http;
 use Integrations\Adapters\Tests\Support\RecordsFetches;
 use Integrations\Adapters\Tests\TestCase;
 use Integrations\Adapters\Zendesk\ZendeskClient;
 use Integrations\Adapters\Zendesk\ZendeskProvider;
 use Integrations\Testing\CreatesIntegration;
+use Zendesk\API\HttpClient as ZendeskAPI;
 
 class ZendeskAttachmentsTest extends TestCase
 {
@@ -26,14 +31,18 @@ class ZendeskAttachmentsTest extends TestCase
         config(['app.debug' => true]);
     }
 
-    private function createClient(): ZendeskClient
+    private function createClient(MockHandler $mockHandler = new MockHandler): ZendeskClient
     {
+        $sdk = new ZendeskAPI('acme');
+        $sdk->setAuth('basic', ['username' => 'test@acme.com', 'token' => 'fake-token']);
+        $sdk->guzzle = new GuzzleClient(['handler' => HandlerStack::create($mockHandler)]);
+
         return new ZendeskClient($this->createIntegration(
             providerKey: 'zendesk',
             providerClass: ZendeskProvider::class,
             credentials: ['email' => 'test@acme.com', 'token' => 'fake-token'],
             metadata: ['subdomain' => 'acme'],
-        ));
+        ), $sdk);
     }
 
     public function test_download_refuses_a_redirect_to_a_private_address(): void
@@ -72,5 +81,61 @@ class ZendeskAttachmentsTest extends TestCase
         $this->assertSame('log contents', $this->createClient()->attachments()->download(self::CONTENT_URL));
 
         $this->assertSame(['zdusercontent.example:443:104.16.51.111'], $this->fetches[1]['curl'][CURLOPT_RESOLVE]);
+    }
+
+    public function test_fresh_url_searches_every_page_of_comments_for_the_attachment(): void
+    {
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
+            $this->commentPage(attachmentId: 2, meta: ['has_more' => true, 'after_cursor' => 'cursor-3']),
+        ]);
+
+        $url = $this->createClient($mockHandler)->attachments()->freshUrl(123, 2);
+
+        $this->assertSame('https://acme.zendesk.com/attachments/2', $url);
+        $this->assertStringContainsString('cursor-2', (string) $mockHandler->getLastRequest()?->getUri());
+    }
+
+    public function test_fresh_url_returns_null_when_no_page_has_the_attachment(): void
+    {
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
+            $this->commentPage(attachmentId: 2, meta: ['has_more' => false, 'after_cursor' => 'cursor-3']),
+        ]);
+
+        $this->assertNull($this->createClient($mockHandler)->attachments()->freshUrl(123, 3));
+        $this->assertCount(0, $mockHandler);
+    }
+
+    /**
+     * @param  array{has_more: bool, after_cursor: string}  $meta
+     */
+    private function commentPage(int $attachmentId, array $meta): Response
+    {
+        return new Response(200, ['Content-Type' => 'application/json'], (string) json_encode([
+            'comments' => [[
+                'id' => 500 + $attachmentId,
+                'type' => 'Comment',
+                'author_id' => 1,
+                'audit_id' => 1001,
+                'body' => 'See the log.',
+                'html_body' => '<p>See the log.</p>',
+                'plain_body' => 'See the log.',
+                'public' => true,
+                'attachments' => [[
+                    'id' => $attachmentId,
+                    'url' => "https://acme.zendesk.com/api/v2/attachments/{$attachmentId}.json",
+                    'file_name' => 'log.txt',
+                    'content_url' => "https://acme.zendesk.com/attachments/{$attachmentId}",
+                    'mapped_content_url' => "https://acme.zendesk.com/attachments/{$attachmentId}",
+                    'content_type' => 'text/plain',
+                    'size' => 12,
+                    'malware_scan_result' => 'malware_not_found',
+                ]],
+                'via' => ['channel' => 'web', 'source' => []],
+                'created_at' => '2026-01-01T00:00:00Z',
+            ]],
+            'meta' => $meta,
+        ]));
     }
 }

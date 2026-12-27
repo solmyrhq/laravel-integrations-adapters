@@ -19,11 +19,14 @@ class GitHubAssets extends GitHubResource
                 ->at($url)
                 ->get(function (RequestContext $ctx) use ($url): string {
                     $uri = CanonicalUrl::parse($url);
-                    $headers = self::isGitHubOverHttps($uri) ? [
-                        'Accept' => 'application/octet-stream',
-                        'Authorization' => 'Bearer '.$this->token(),
-                        'X-GitHub-Api-Version' => '2022-11-28',
-                    ] : [];
+                    $headers = [];
+                    if (self::isGitHubOverHttps($uri)) {
+                        $headers = [
+                            'Accept' => 'application/octet-stream',
+                            'Authorization' => 'Bearer '.$this->token(),
+                            'X-GitHub-Api-Version' => '2022-11-28',
+                        ];
+                    }
 
                     $response = app(PublicUrlFetcher::class)->get((string) $uri, $headers);
 
@@ -35,7 +38,11 @@ class GitHubAssets extends GitHubResource
                     return $response->body();
                 });
 
-            return is_string($result) ? $result : null;
+            if (! is_string($result)) {
+                return null;
+            }
+
+            return $result;
         });
     }
 

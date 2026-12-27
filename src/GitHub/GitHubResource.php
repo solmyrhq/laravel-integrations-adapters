@@ -10,6 +10,7 @@ use Github\Client as GithubSdkClient;
 use Integrations\Adapters\Concerns\HandlesErrors;
 use Integrations\Models\Integration;
 use Integrations\RequestContext;
+use Psr\Http\Message\ResponseInterface;
 use RuntimeException;
 
 abstract class GitHubResource
@@ -69,16 +70,31 @@ abstract class GitHubResource
         }
 
         $requestId = $last->getHeaderLine('X-GitHub-Request-Id');
-        $rawRemaining = $last->getHeaderLine('X-RateLimit-Remaining');
-        $rawReset = $last->getHeaderLine('X-RateLimit-Reset');
+        if ($requestId === '') {
+            $requestId = null;
+        }
 
-        $remaining = is_numeric($rawRemaining) ? (int) $rawRemaining : null;
-        $resetAt = is_numeric($rawReset) ? CarbonImmutable::createFromTimestamp((int) $rawReset) : null;
+        $resetAt = null;
+        $resetTimestamp = self::numericHeader($last, 'X-RateLimit-Reset');
+        if ($resetTimestamp !== null) {
+            $resetAt = CarbonImmutable::createFromTimestamp($resetTimestamp);
+        }
 
         $ctx->reportResponseMetadata(
-            providerRequestId: $requestId !== '' ? $requestId : null,
-            rateLimitRemaining: $remaining,
+            providerRequestId: $requestId,
+            rateLimitRemaining: self::numericHeader($last, 'X-RateLimit-Remaining'),
             rateLimitResetAt: $resetAt,
         );
+    }
+
+    private static function numericHeader(ResponseInterface $response, string $name): ?int
+    {
+        $value = $response->getHeaderLine($name);
+
+        if (! is_numeric($value)) {
+            return null;
+        }
+
+        return (int) $value;
     }
 }
