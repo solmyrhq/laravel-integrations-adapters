@@ -46,11 +46,7 @@ class ZendeskAttachments extends ZendeskResource
                     return $url;
                 }
 
-                $cursor = null;
-                if ($response->meta->has_more) {
-                    $cursor = $response->meta->after_cursor;
-                }
-
+                $cursor = $response->meta->nextCursor();
                 $params['page[after]'] = $cursor;
             } while ($cursor !== null);
 

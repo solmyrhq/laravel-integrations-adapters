@@ -107,8 +107,20 @@ class ZendeskAttachmentsTest extends TestCase
         $this->assertCount(0, $mockHandler);
     }
 
+    public function test_fresh_url_does_not_report_an_attachment_as_missing_when_it_cannot_read_every_page(): void
+    {
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => null]),
+        ]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('incomplete');
+
+        $this->createClient($mockHandler)->attachments()->freshUrl(123, 3);
+    }
+
     /**
-     * @param  array{has_more: bool, after_cursor: string}  $meta
+     * @param  array{has_more: bool, after_cursor: string|null}  $meta
      */
     private function commentPage(int $attachmentId, array $meta): Response
     {

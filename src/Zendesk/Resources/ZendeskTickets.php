@@ -6,8 +6,9 @@ namespace Integrations\Adapters\Zendesk\Resources;
 
 use Illuminate\Support\Collection;
 use Integrations\Adapters\Zendesk\Data\ZendeskIncrementalTicketResponse;
-use Integrations\Adapters\Zendesk\Data\ZendeskSearchResponse;
 use Integrations\Adapters\Zendesk\Data\ZendeskTicketData;
+use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdListResponse;
+use Integrations\Adapters\Zendesk\Data\ZendeskTicketListResponse;
 use Integrations\Adapters\Zendesk\Data\ZendeskUserData;
 use Integrations\Adapters\Zendesk\Enums\ZendeskStatus;
 use Integrations\Adapters\Zendesk\ZendeskResource;
@@ -146,8 +147,18 @@ class ZendeskTickets extends ZendeskResource
     }
 
     /**
-     * Get tickets with ID greater than the specified minimum.
-     * Fetches recent tickets via Search API and filters locally by ID.
+     * Get tickets with an ID greater than `$minId`, in ascending order of ID.
+     *
+     * Sends one request for every 100 IDs, including IDs that have no ticket.
+     * If the newest ID is 1,000,000, a `$minId` of 0 takes about 10,000
+     * requests. Zendesk does not list archived tickets, so after the newest
+     * listed ticket this continues until a request finds no ticket.
+     *
+     * If a request fails, this throws. The callback has then received every
+     * ticket from the earlier requests, so pass the highest ID it received as
+     * `$minId` to continue. A ticket with a lower ID can appear later, because
+     * Zendesk can assign an ID before the ticket exists. To find such tickets,
+     * start a little lower and skip the tickets that you already have.
      *
      * @param  callable(ZendeskTicketData, ZendeskUserData|null): void  $callback
      *
@@ -155,41 +166,41 @@ class ZendeskTickets extends ZendeskResource
      */
     public function newerThan(int $minId, callable $callback): void
     {
-        $page = 1;
-        $originalBasePath = $this->sdk()->getApiBasePath();
+        $newestId = $this->newestListedTicketId();
+        $lastId = max($minId, 0);
 
-        try {
-            do {
-                $this->sdk()->setApiBasePath('api/v2/');
+        do {
+            $ids = range($lastId + 1, $lastId + 100);
+            $lastId += 100;
 
-                $response = $this->integration
-                    ->at("search.json?page={$page}")
-                    ->as(ZendeskSearchResponse::class)
-                    ->withData(['min_id' => $minId, 'page' => $page])
-                    ->get(fn () => self::decodeSdkResponse(Http::send(
-                        $this->sdk(),
-                        'search.json',
-                        [
-                            'queryParams' => [
-                                'query' => 'type:ticket',
-                                'sort_by' => 'created_at',
-                                'sort_order' => 'desc',
-                                'page' => $page,
-                                'include' => 'tickets(users)',
-                            ],
-                        ]
-                    )));
+            $response = $this->integration
+                ->at('tickets/show_many.json')
+                ->as(ZendeskTicketListResponse::class)
+                ->withData(['ids' => implode(',', $ids), 'include' => 'users'])
+                ->get(fn () => $this->sdk()->tickets()->findMany($ids, ['include' => ['users']]));
 
-                $users = $response->users->keyBy('id');
+            // Ends the loop when a test's fake always returns the same ticket.
+            $tickets = $response->tickets->whereIn('id', $ids)->sortBy('id');
 
-                $this->dispatchTicketsNewerThan($response->results, $users, $minId, $callback);
+            $this->dispatchTickets($tickets, $response->users->keyBy('id'), $callback);
+        } while ($tickets->isNotEmpty() || $lastId < $newestId);
+    }
 
-                $hasNextPage = $response->next_page !== null;
-                $page++;
-            } while ($hasNextPage);
-        } finally {
-            $this->sdk()->setApiBasePath($originalBasePath);
-        }
+    /**
+     * Returns 0 if Zendesk lists no tickets.
+     */
+    private function newestListedTicketId(): int
+    {
+        // By default, Zendesk lists only the tickets that human agents handled.
+        $params = ['sort' => '-id', 'page[size]' => 1, 'support_type_scope' => 'all'];
+
+        $response = $this->integration
+            ->at('tickets.json?sort=-id')
+            ->as(ZendeskTicketIdListResponse::class)
+            ->withData($params)
+            ->get(fn () => $this->sdk()->tickets()->findAll($params));
+
+        return $response->tickets->first()->id ?? 0;
     }
 
     /**
@@ -207,28 +218,14 @@ class ZendeskTickets extends ZendeskResource
     }
 
     /**
-     * @param  Collection<int, ZendeskTicketData>  $tickets
-     * @param  Collection<int|string, ZendeskUserData>  $users
-     * @param  callable(ZendeskTicketData, ZendeskUserData|null): void  $callback
-     *
-     * @param-immediately-invoked-callable $callback
-     */
-    private function dispatchTicketsNewerThan(Collection $tickets, Collection $users, int $minId, callable $callback): void
-    {
-        foreach ($tickets as $ticket) {
-            if ($ticket->id <= $minId) {
-                continue;
-            }
-
-            $callback($ticket, self::requesterOf($ticket, $users));
-        }
-    }
-
-    /**
      * @param  Collection<int|string, ZendeskUserData>  $users
      */
     private static function requesterOf(ZendeskTicketData $ticket, Collection $users): ?ZendeskUserData
     {
+        if ($ticket->requester_id === null) {
+            return null;
+        }
+
         $user = $users[$ticket->requester_id] ?? null;
 
         if (! $user instanceof ZendeskUserData) {

@@ -7,6 +7,9 @@ namespace Integrations\Adapters\Tests\Unit\Zendesk;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Log;
@@ -23,11 +26,18 @@ use Integrations\Models\Integration;
 use Integrations\Models\IntegrationRequest;
 use Integrations\Testing\CreatesIntegration;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
+use Psr\Http\Message\RequestInterface;
+use Spatie\LaravelData\Support\Creation\ValidationStrategy;
+use Zendesk\API\Exceptions\ApiResponseException;
 use Zendesk\API\HttpClient as ZendeskAPI;
 
 class ZendeskClientTest extends TestCase
 {
     use CreatesIntegration;
+
+    /** @var list<array{request: RequestInterface}> */
+    private array $sent = [];
 
     private function createIntegrationModel(): Integration
     {
@@ -39,9 +49,13 @@ class ZendeskClientTest extends TestCase
         );
     }
 
-    private function createMockSdk(MockHandler $mockHandler): ZendeskAPI
+    /**
+     * @param  callable(RequestInterface, array<string, mixed>): PromiseInterface  $handler
+     */
+    private function createMockSdk(callable $handler): ZendeskAPI
     {
-        $handlerStack = HandlerStack::create($mockHandler);
+        $handlerStack = HandlerStack::create($handler);
+        $handlerStack->push(Middleware::history($this->sent));
         $sdk = new ZendeskAPI('acme');
         $sdk->setAuth('basic', ['username' => 'test@acme.com', 'token' => 'fake-token']);
         $sdk->guzzle = new GuzzleClient(['handler' => $handlerStack]);
@@ -171,6 +185,127 @@ class ZendeskClientTest extends TestCase
         return new Response($status, ['Content-Type' => 'application/json'], is_string($json) ? $json : '{}');
     }
 
+    /**
+     * A fake Zendesk account. `tickets.json` leaves out archived tickets, and `tickets/show_many.json` returns them.
+     *
+     * @param  list<int>  $ids
+     * @param  list<int>  $archivedIds
+     * @return callable(RequestInterface): PromiseInterface
+     */
+    private function zendeskWithTickets(array $ids, array $archivedIds = []): callable
+    {
+        return function (RequestInterface $request) use ($ids, $archivedIds): PromiseInterface {
+            parse_str($request->getUri()->getQuery(), $query);
+
+            $found = null;
+            if ($request->getUri()->getPath() === '/api/v2/tickets.json') {
+                $found = array_slice(array_reverse($ids), 0, (int) $query['page']['size']);
+            }
+
+            if ($request->getUri()->getPath() === '/api/v2/tickets/show_many.json') {
+                $asked = array_map(intval(...), explode(',', $query['ids']));
+                if (count($asked) <= 100) {
+                    $found = array_values(array_intersect([...$ids, ...$archivedIds], $asked));
+                    rsort($found);
+                }
+            }
+
+            if ($found === null) {
+                return Create::promiseFor($this->jsonResponse(['error' => 'Unexpected request'], 422));
+            }
+
+            return Create::promiseFor($this->jsonResponse([
+                'tickets' => array_map(fn (int $id): array => array_merge($this->fakeTicket(), ['id' => $id]), $found),
+                'users' => [],
+            ]));
+        };
+    }
+
+    /**
+     * @param  callable(RequestInterface): PromiseInterface  $zendesk
+     * @return list<int>
+     */
+    private function idsNewerThan(int $minId, callable $zendesk): array
+    {
+        $ids = [];
+        (new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk($zendesk)))->tickets()
+            ->newerThan($minId, function (ZendeskTicketData $ticket) use (&$ids): void {
+                $ids[] = $ticket->id;
+            });
+
+        return $ids;
+    }
+
+    /**
+     * The first and last ID of each batch that the client asked for.
+     *
+     * @return list<array{int, int}>
+     */
+    private function batches(): array
+    {
+        $batches = [];
+        foreach ($this->sent as ['request' => $request]) {
+            if (str_ends_with($request->getUri()->getPath(), '/show_many.json')) {
+                parse_str($request->getUri()->getQuery(), $query);
+                $ids = array_map(intval(...), explode(',', $query['ids']));
+                $batches[] = [min($ids), max($ids)];
+            }
+        }
+
+        return $batches;
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $results
+     */
+    private function searchPage(array $results, ?string $nextCursor = null): Response
+    {
+        return $this->jsonResponse([
+            'results' => $results,
+            'meta' => ['has_more' => $nextCursor !== null, 'after_cursor' => $nextCursor ?? 'end', 'before_cursor' => null],
+        ]);
+    }
+
+    /**
+     * A fake Zendesk account with one ticket per page and one comment per ticket. A comment's ID is 10,000 higher than its
+     * ticket's. As in Zendesk, a request for page 11 of a normal search fails with a 422.
+     *
+     * @return callable(RequestInterface): PromiseInterface
+     */
+    private function zendeskWithElevenPagesOfTickets(): callable
+    {
+        return function (RequestInterface $request): PromiseInterface {
+            parse_str($request->getUri()->getQuery(), $query);
+
+            if (preg_match('#/tickets/(\d+)/comments#', $request->getUri()->getPath(), $match) === 1) {
+                return Create::promiseFor($this->jsonResponse([
+                    'comments' => [$this->fakeComment(10_000 + (int) $match[1])],
+                    'meta' => ['has_more' => false],
+                ]));
+            }
+
+            if (str_ends_with($request->getUri()->getPath(), '/search.json')) {
+                $page = (int) $query['page'];
+                if ($page > 10) {
+                    return Create::promiseFor($this->jsonResponse(['error' => 'Insufficient Resource Error'], 422));
+                }
+
+                return Create::promiseFor($this->jsonResponse([
+                    'results' => [array_merge($this->fakeTicket(), ['id' => $page])],
+                    'next_page' => 'https://acme.zendesk.com/api/v2/search.json?page='.($page + 1),
+                ]));
+            }
+
+            $page = (int) ($query['page']['after'] ?? 1);
+            $nextCursor = null;
+            if ($page < 11) {
+                $nextCursor = (string) ($page + 1);
+            }
+
+            return Create::promiseFor($this->searchPage([array_merge($this->fakeTicket(), ['id' => $page])], $nextCursor));
+        };
+    }
+
     public function test_get_ticket_returns_ticket_data(): void
     {
         $mockHandler = new MockHandler([
@@ -257,10 +392,7 @@ class ZendeskClientTest extends TestCase
     {
         $mockHandler = new MockHandler([
             // Search response: 2 tickets
-            $this->jsonResponse([
-                'results' => [$this->fakeTicket(), array_merge($this->fakeTicket(), ['id' => 456])],
-                'next_page' => null,
-            ]),
+            $this->searchPage([$this->fakeTicket(), array_merge($this->fakeTicket(), ['id' => 456])]),
             // Comments for ticket 123: one old, one new
             $this->jsonResponse([
                 'comments' => [$this->fakeComment(90), $this->fakeComment(110)],
@@ -292,12 +424,7 @@ class ZendeskClientTest extends TestCase
 
     public function test_comments_newer_than_handles_no_search_results(): void
     {
-        $mockHandler = new MockHandler([
-            $this->jsonResponse([
-                'results' => [],
-                'next_page' => null,
-            ]),
-        ]);
+        $mockHandler = new MockHandler([$this->searchPage([])]);
 
         $integration = $this->createIntegrationModel();
         $sdk = $this->createMockSdk($mockHandler);
@@ -315,15 +442,11 @@ class ZendeskClientTest extends TestCase
     {
         $mockHandler = new MockHandler([
             // Search page 1: 1 ticket, has next page
-            $this->jsonResponse([
-                'results' => [$this->fakeTicket()],
-                'next_page' => 'https://acme.zendesk.com/api/v2/search.json?page=2',
-            ]),
-            // Search page 2: 1 ticket, no next page
-            $this->jsonResponse([
-                'results' => [array_merge($this->fakeTicket(), ['id' => 456])],
-                'next_page' => null,
-            ]),
+            $this->searchPage([$this->fakeTicket()], 'cursor-2'),
+            // Search page 2: no tickets, has next page
+            $this->searchPage([], 'cursor-3'),
+            // Search page 3: 1 ticket, no next page
+            $this->searchPage([array_merge($this->fakeTicket(), ['id' => 456])]),
             // Comments for ticket 123
             $this->jsonResponse([
                 'comments' => [$this->fakeComment(200)],
@@ -351,6 +474,82 @@ class ZendeskClientTest extends TestCase
         $this->assertSame(123, $results[0][1]);
         $this->assertSame(201, $results[1][0]->id);
         $this->assertSame(456, $results[1][1]);
+
+        foreach ([null, 'cursor-2', 'cursor-3'] as $index => $cursor) {
+            $uri = $this->sent[$index]['request']->getUri();
+            parse_str($uri->getQuery(), $query);
+
+            $this->assertSame('/api/v2/search/export', $uri->getPath());
+            $this->assertSame(['type' => 'ticket'], $query['filter'] ?? null);
+            $this->assertStringStartsWith('updated>', $query['query'] ?? '');
+            $this->assertSame('100', $query['page']['size'] ?? null);
+            $this->assertSame($cursor, $query['page']['after'] ?? null);
+        }
+    }
+
+    public function test_comments_newer_than_restores_the_api_base_path(): void
+    {
+        $sdk = $this->createMockSdk(new MockHandler([$this->searchPage([])]));
+        $sdk->setApiBasePath('custom/');
+
+        (new ZendeskClient($this->createIntegrationModel(), $sdk))->comments()->newerThan(100, function (): void {});
+
+        $this->assertSame('/api/v2/search/export', $this->sent[0]['request']->getUri()->getPath());
+        $this->assertSame('custom/', $sdk->getApiBasePath());
+    }
+
+    public function test_comments_newer_than_reads_more_tickets_than_a_normal_search_returns(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk($this->zendeskWithElevenPagesOfTickets()));
+
+        $ticketIds = [];
+        $client->comments()->newerThan(10_000, function (ZendeskCommentData $comment, int $ticketId) use (&$ticketIds): void {
+            $ticketIds[] = $ticketId;
+        });
+
+        $this->assertSame(range(1, 11), $ticketIds);
+    }
+
+    public function test_comments_newer_than_accepts_a_ticket_with_a_value_that_the_package_does_not_know(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->searchPage([array_merge($this->fakeTicket(), ['status' => 'unheard-of'])]),
+            $this->jsonResponse(['comments' => [$this->fakeComment(200)], 'meta' => ['has_more' => false]]),
+        ])));
+
+        $ids = [];
+        $client->comments()->newerThan(100, function (ZendeskCommentData $comment) use (&$ids): void {
+            $ids[] = $comment->id;
+        });
+
+        $this->assertSame([200], $ids);
+    }
+
+    public function test_comments_newer_than_throws_when_zendesk_gives_no_cursor_for_the_next_page_of_tickets(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['results' => [$this->fakeTicket()], 'meta' => ['has_more' => true, 'after_cursor' => null]]),
+            $this->jsonResponse(['comments' => [$this->fakeComment(200)], 'meta' => ['has_more' => false]]),
+        ])));
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('incomplete');
+
+        $client->comments()->newerThan(100, function (): void {
+            throw new \LogicException('The callback got a comment from an incomplete list of tickets.');
+        });
+    }
+
+    public function test_comments_newer_than_throws_when_zendesk_does_not_say_whether_there_are_more_tickets(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['results' => [$this->fakeTicket()]]),
+        ])));
+
+        $this->expectException(SchemaDriftException::class);
+        $this->expectExceptionMessage('meta');
+
+        $client->comments()->newerThan(100, function (): void {});
     }
 
     public function test_since_hydrates_incremental_tickets_through_real_decode_path(): void
@@ -420,10 +619,13 @@ class ZendeskClientTest extends TestCase
         $this->assertSame('', $received[0]->raw_subject);
     }
 
-    public function test_since_rejects_an_incremental_ticket_without_a_subject(): void
+    #[TestWith(['subject', 'subject'])]
+    #[TestWith(['raw_subject', 'raw subject'])]
+    #[TestWith(['description', 'description'])]
+    public function test_since_rejects_an_incremental_ticket_without_a_text(string $property, string $label): void
     {
         $ticket = $this->fakeTicket();
-        unset($ticket['subject']);
+        unset($ticket[$property]);
 
         $mockHandler = new MockHandler([
             $this->jsonResponse([
@@ -440,7 +642,7 @@ class ZendeskClientTest extends TestCase
         $client = new ZendeskClient($integration, $sdk);
 
         $this->expectException(SchemaDriftException::class);
-        $this->expectExceptionMessage('tickets.0.subject');
+        $this->expectExceptionMessage("The tickets.0.{$label} field");
 
         $client->tickets()->since(new \DateTimeImmutable('2026-01-01T00:00:00Z'), function (): void {});
     }
@@ -448,15 +650,15 @@ class ZendeskClientTest extends TestCase
     public function test_tickets_newer_than_passes_each_new_ticket_with_its_requester_if_known(): void
     {
         $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['tickets' => [array_merge($this->fakeTicket(), ['id' => 1003, 'status' => 'unheard-of'])]]),
             $this->jsonResponse([
-                'results' => [
+                'tickets' => [
                     array_merge($this->fakeTicket(), ['id' => 1003, 'requester_id' => 456]),
                     array_merge($this->fakeTicket(), ['id' => 1002, 'requester_id' => 999]),
-                    array_merge($this->fakeTicket(), ['id' => 1001, 'requester_id' => 456]),
                 ],
                 'users' => [$this->fakeUser()],
-                'next_page' => null,
             ]),
+            $this->jsonResponse(['tickets' => []]),
         ])));
 
         /** @var list<array{int, ?int}> $received */
@@ -465,7 +667,248 @@ class ZendeskClientTest extends TestCase
             $received[] = [$ticket->id, $user?->id];
         });
 
-        $this->assertSame([[1003, 456], [1002, null]], $received);
+        $this->assertSame([[1002, null], [1003, 456]], $received);
+
+        $this->assertCount(3, $this->sent);
+        parse_str($this->sent[0]['request']->getUri()->getQuery(), $newest);
+        $this->assertSame(['sort' => '-id', 'page' => ['size' => '1'], 'support_type_scope' => 'all'], $newest);
+        parse_str($this->sent[1]['request']->getUri()->getQuery(), $batch);
+        $this->assertSame(['ids' => implode(',', range(1002, 1101)), 'include' => 'users'], $batch);
+    }
+
+    public function test_tickets_newer_than_sends_two_requests_when_there_is_nothing_new(): void
+    {
+        $this->assertSame([], $this->idsNewerThan(1003, $this->zendeskWithTickets([1002, 1003])));
+        $this->assertCount(2, $this->sent);
+        $this->assertSame([[1004, 1103]], $this->batches());
+    }
+
+    public function test_tickets_newer_than_accepts_an_account_with_no_tickets(): void
+    {
+        $this->assertSame([], $this->idsNewerThan(0, $this->zendeskWithTickets([])));
+        $this->assertSame([[1, 100]], $this->batches());
+    }
+
+    public function test_tickets_newer_than_starts_at_the_first_ticket_for_a_negative_id(): void
+    {
+        $this->assertSame([1, 2], $this->idsNewerThan(-500, $this->zendeskWithTickets([1, 2])));
+        $this->assertSame([[1, 100], [101, 200]], $this->batches());
+    }
+
+    public function test_tickets_newer_than_reads_past_a_gap_of_deleted_tickets(): void
+    {
+        $this->assertSame([101, 450], $this->idsNewerThan(100, $this->zendeskWithTickets([100, 101, 450])));
+        $this->assertSame([[101, 200], [201, 300], [301, 400], [401, 500], [501, 600]], $this->batches());
+    }
+
+    public function test_tickets_newer_than_finds_archived_tickets_that_are_newer_than_the_newest_listed_one(): void
+    {
+        $this->assertSame([101, 150, 250], $this->idsNewerThan(100, $this->zendeskWithTickets([100, 101], archivedIds: [150, 250])));
+        $this->assertSame([[101, 200], [201, 300], [301, 400]], $this->batches());
+    }
+
+    public function test_tickets_newer_than_can_continue_from_the_highest_id_after_a_failure(): void
+    {
+        $account = $this->zendeskWithTickets([1, 100, 101, 200, 250]);
+        $requests = 0;
+        $failsOnThirdRequest = function (RequestInterface $request) use ($account, &$requests): PromiseInterface {
+            $requests++;
+            if ($requests === 3) {
+                return Create::promiseFor($this->jsonResponse(['error' => 'Forbidden'], 403));
+            }
+
+            return $account($request);
+        };
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk($failsOnThirdRequest));
+        $ids = [];
+        $collect = function (ZendeskTicketData $ticket) use (&$ids): void {
+            $ids[] = $ticket->id;
+        };
+
+        try {
+            $client->tickets()->newerThan(0, $collect);
+            $this->fail('The second batch did not fail.');
+        } catch (ApiResponseException) {
+            $this->assertSame([1, 100], $ids);
+        }
+
+        $client->tickets()->newerThan(max($ids), $collect);
+
+        $this->assertSame([1, 100, 101, 200, 250], $ids);
+    }
+
+    public function test_tickets_newer_than_stops_when_every_response_has_the_same_ticket(): void
+    {
+        $sameTicket = fn (): PromiseInterface => Create::promiseFor($this->jsonResponse(['tickets' => [array_merge($this->fakeTicket(), ['id' => 5])]]));
+
+        $this->assertSame([5], $this->idsNewerThan(0, $sameTicket));
+        $this->assertSame([[1, 100], [101, 200]], $this->batches());
+    }
+
+    public function test_reading_tickets_accepts_an_empty_description(): void
+    {
+        config(['app.debug' => true]);
+
+        $ticket = array_merge($this->fakeTicket(), ['description' => '']);
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['ticket' => $ticket]),
+            $this->jsonResponse(['tickets' => [$ticket], 'users' => [], 'next_page' => null, 'count' => 1]),
+            $this->jsonResponse(['tickets' => [$ticket]]),
+            $this->jsonResponse(['tickets' => [$ticket], 'users' => []]),
+            $this->jsonResponse(['tickets' => []]),
+        ])));
+
+        $descriptions = [$client->tickets()->get(123)?->description];
+        $collect = function (ZendeskTicketData $ticket) use (&$descriptions): void {
+            $descriptions[] = $ticket->description;
+        };
+        $client->tickets()->since(new \DateTimeImmutable('2026-01-01T00:00:00Z'), $collect);
+        $client->tickets()->newerThan(122, $collect);
+
+        $this->assertSame(['', '', ''], $descriptions);
+    }
+
+    public function test_a_ticket_without_an_encoded_id_can_be_rebuilt_from_its_array(): void
+    {
+        $ticket = ZendeskTicketData::from($this->fakeTicket())->toArray();
+
+        $this->assertSame('', $ticket['encoded_id']);
+        $this->assertSame($ticket, ZendeskTicketData::from($ticket)->toArray());
+    }
+
+    public function test_a_comment_whose_attachment_has_no_malware_scan_can_be_rebuilt_from_its_array(): void
+    {
+        $comment = ZendeskCommentData::from(array_merge($this->fakeComment(1), ['attachments' => [[
+            'id' => 5,
+            'url' => 'https://acme.zendesk.com/api/v2/attachments/5.json',
+            'file_name' => 'log.txt',
+            'content_url' => 'https://acme.zendesk.com/attachments/token/abc/?name=log.txt',
+            'mapped_content_url' => 'https://acme.zendesk.com/attachments/token/abc/?name=log.txt',
+            'content_type' => 'text/plain',
+            'size' => 12,
+        ]]]))->toArray();
+
+        $this->assertSame('', $comment['attachments'][0]['malware_scan_result']);
+        $this->assertSame($comment, ZendeskCommentData::from($comment)->toArray());
+    }
+
+    #[DataProvider('nullableTicketProperties')]
+    public function test_reading_tickets_accepts_a_null_and_keeps_the_rest_of_the_page(string $property): void
+    {
+        config(['app.debug' => true]);
+
+        $withNull = array_merge($this->fakeTicket(), ['id' => 101, 'requester_id' => 456, $property => null]);
+        $other = array_merge($this->fakeTicket(), ['id' => 102, 'requester_id' => 456]);
+        $page = ['tickets' => [$withNull, $other], 'users' => [$this->fakeUser()]];
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['ticket' => $withNull]),
+            $this->jsonResponse([...$page, 'next_page' => null, 'count' => 2]),
+            $this->jsonResponse(['tickets' => [$other]]),
+            $this->jsonResponse($page),
+            $this->jsonResponse(['tickets' => []]),
+        ])));
+
+        $ticket = $client->tickets()->get(101);
+        $this->assertInstanceOf(ZendeskTicketData::class, $ticket);
+        $this->assertNull($ticket->{$property});
+
+        $received = [];
+        $collect = function (ZendeskTicketData $ticket, ?ZendeskUserData $requester) use (&$received, $property): void {
+            $received[] = [$ticket->id, $ticket->{$property}, $requester?->id];
+        };
+        $client->tickets()->since(new \DateTimeImmutable('2026-01-01T00:00:00Z'), $collect);
+        $client->tickets()->newerThan(100, $collect);
+
+        $requesterOfNull = $property === 'requester_id' ? null : 456;
+        $expected = [[101, null, $requesterOfNull], [102, $other[$property], 456]];
+        $this->assertSame([...$expected, ...$expected], $received);
+    }
+
+    /**
+     * Null as an array offset is deprecated in PHP 8.5. This test sets its own error handler because Laravel's handler
+     * keeps deprecations out of the test results.
+     */
+    public function test_reading_a_ticket_without_a_requester_causes_no_deprecation(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['tickets' => [array_merge($this->fakeTicket(), ['requester_id' => null])], 'users' => [$this->fakeUser()], 'next_page' => null]),
+        ])));
+
+        $deprecations = [];
+        set_error_handler(function (int $level, string $message) use (&$deprecations): bool {
+            $deprecations[] = $message;
+
+            return true;
+        }, E_DEPRECATED);
+
+        try {
+            $client->tickets()->since(new \DateTimeImmutable('2026-01-01T00:00:00Z'), function (): void {});
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $deprecations);
+    }
+
+    #[DataProvider('nullableTicketProperties')]
+    public function test_reading_tickets_refuses_a_ticket_without_a_nullable_property(string $property): void
+    {
+        $ticket = $this->fakeTicket();
+        unset($ticket[$property]);
+
+        foreach ([ValidationStrategy::Always, ValidationStrategy::OnlyRequests] as $strategy) {
+            config(['data.validation_strategy' => $strategy->value]);
+
+            $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+                $this->jsonResponse(['tickets' => [$ticket], 'users' => [], 'next_page' => null, 'count' => 1]),
+            ])));
+
+            $this->assertThrows(
+                fn () => $client->tickets()->since(new \DateTimeImmutable('2026-01-01T00:00:00Z'), function (): void {}),
+                fn (SchemaDriftException $e): bool => str_contains(str_replace('_', ' ', $e->getMessage()), str_replace('_', ' ', $property)),
+            );
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function nullableTicketProperties(): array
+    {
+        return [
+            'group' => ['group_id'],
+            'custom status' => ['custom_status_id'],
+            'requester' => ['requester_id'],
+            'submitter' => ['submitter_id'],
+            'subject' => ['subject'],
+            'raw subject' => ['raw_subject'],
+        ];
+    }
+
+    public function test_listing_comments_accepts_a_null_author_but_not_a_missing_one(): void
+    {
+        $withoutAuthor = $this->fakeComment(3);
+        unset($withoutAuthor['author_id']);
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse([
+                'comments' => [array_merge($this->fakeComment(1), ['author_id' => null]), $this->fakeComment(2)],
+                'meta' => ['has_more' => false],
+            ]),
+            $this->jsonResponse(['comments' => [$withoutAuthor], 'meta' => ['has_more' => false]]),
+        ])));
+
+        $authors = [];
+        $client->comments()->list(123, function (ZendeskCommentData $comment) use (&$authors): void {
+            $authors[$comment->id] = $comment->author_id;
+        });
+        $this->assertSame([1 => null, 2 => 1], $authors);
+
+        $this->expectException(SchemaDriftException::class);
+        $this->expectExceptionMessage('author_id');
+        $client->comments()->list(123, function (): void {});
     }
 
     public function test_since_passes_null_for_a_requester_that_zendesk_did_not_sideload(): void
@@ -512,6 +955,18 @@ class ZendeskClientTest extends TestCase
         $this->assertSame([1, 2], $ids);
         $this->assertCount(0, $mockHandler);
         $this->assertStringContainsString('cursor-2', (string) $mockHandler->getLastRequest()?->getUri());
+    }
+
+    public function test_listing_comments_throws_when_zendesk_gives_no_cursor_for_the_next_page(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['comments' => [$this->fakeComment(1)], 'meta' => ['has_more' => true, 'after_cursor' => null]]),
+        ])));
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('incomplete');
+
+        $client->comments()->list(123, function (): void {});
     }
 
     public function test_adding_a_comment_returns_the_comment_from_the_audit(): void
@@ -614,6 +1069,41 @@ class ZendeskClientTest extends TestCase
         });
 
         $this->assertSame([1 => [], 2 => [], 3 => []], $metadata);
+    }
+
+    public function test_listing_comments_accepts_empty_bodies(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse([
+                'comments' => [array_merge($this->fakeComment(1), ['body' => '', 'html_body' => '', 'plain_body' => ''])],
+                'meta' => ['has_more' => false],
+            ]),
+        ])));
+
+        $bodies = [];
+        $client->comments()->list(123, function (ZendeskCommentData $comment) use (&$bodies): void {
+            $bodies = [$comment->body, $comment->html_body, $comment->plain_body];
+        });
+
+        $this->assertSame(['', '', ''], $bodies);
+    }
+
+    #[TestWith(['body', 'body'])]
+    #[TestWith(['html_body', 'html body'])]
+    #[TestWith(['plain_body', 'plain body'])]
+    public function test_listing_comments_refuses_a_comment_without_a_body(string $property, string $label): void
+    {
+        $comment = $this->fakeComment(1);
+        unset($comment[$property]);
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['comments' => [$comment], 'meta' => ['has_more' => false]]),
+        ])));
+
+        $this->expectException(SchemaDriftException::class);
+        $this->expectExceptionMessage("The comments.0.{$label} field");
+
+        $client->comments()->list(123, function (): void {});
     }
 
     public function test_listing_comments_refuses_metadata_that_is_not_an_array(): void
@@ -721,10 +1211,29 @@ class ZendeskClientTest extends TestCase
 
         $this->assertInstanceOf(ZendeskCommentData::class, $comment);
         $this->assertTrue($comment->public);
-        $this->assertSame(0, $comment->author_id);
+        $this->assertNull($comment->author_id);
         $this->assertSame(0, $comment->audit_id);
         $this->assertTrue($comment->created_at->equalTo(now()));
         $this->assertSame('yesterday', $comment->original['created_at'] ?? null);
+    }
+
+    public function test_a_posted_comment_has_a_null_author_and_is_reported_when_the_response_has_no_author(): void
+    {
+        Exceptions::fake();
+
+        $event = $this->fakeCommentEvent();
+        unset($event['author_id']);
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['audit' => ['id' => 77, 'created_at' => '2026-01-01T00:00:00Z', 'events' => [$event]]]),
+        ])));
+
+        $comment = $client->comments()->add(123, 'Hello');
+
+        $this->assertInstanceOf(ZendeskCommentData::class, $comment);
+        $this->assertNull($comment->author_id);
+        $this->assertSame(77, $comment->audit_id);
+        Exceptions::assertReported(fn (SchemaDriftException $e): bool => str_contains($e->getMessage(), 'author_id'));
     }
 
     #[DataProvider('debugModes')]

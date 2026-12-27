@@ -6,12 +6,15 @@ namespace Integrations\Adapters\Zendesk\Data;
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Integrations\Adapters\Zendesk\Concerns\RefusesMissingFields;
 use Integrations\Adapters\Zendesk\Enums\ZendeskStatus;
 use Spatie\LaravelData\Attributes\DataCollectionOf;
 use Spatie\LaravelData\Data;
 
 class ZendeskTicketData extends Data
 {
+    use RefusesMissingFields;
+
     /**
      * @param  Collection<int, ZendeskCustomFieldData>  $custom_fields
      * @param  array<int, string>|null  $tags
@@ -26,18 +29,18 @@ class ZendeskTicketData extends Data
         public readonly int $id,
         public readonly string $url,
         public readonly ?string $external_id,
-        public readonly string $subject,
-        public readonly string $raw_subject,
+        public readonly ?string $subject,
+        public readonly ?string $raw_subject,
         public readonly string $description,
         public readonly ZendeskStatus $status,
         public readonly ?string $type,
         public readonly ?string $priority,
-        public readonly int $custom_status_id,
-        public readonly int $requester_id,
-        public readonly int $submitter_id,
+        public readonly ?int $custom_status_id,
+        public readonly ?int $requester_id,
+        public readonly ?int $submitter_id,
         public readonly ?int $assignee_id,
         public readonly ?int $organization_id,
-        public readonly int $group_id,
+        public readonly ?int $group_id,
         public readonly ?int $brand_id,
         public readonly ?int $forum_topic_id,
         public readonly ?int $problem_id,
@@ -66,15 +69,18 @@ class ZendeskTicketData extends Data
     ) {}
 
     /**
-     * Accepts the empty `subject` and `raw_subject` that Zendesk sends for a ticket created from an email with no subject.
+     * Accepts the empty `subject`, `raw_subject` and `description` that Zendesk sends for a ticket
+     * created from an email with no subject or text. Also accepts the empty default of `encoded_id`.
      *
      * @return array<string, list<string>>
      */
     public static function rules(): array
     {
         return [
-            'subject' => ['present', 'string'],
-            'raw_subject' => ['present', 'string'],
+            'subject' => ['present', 'nullable', 'string'],
+            'raw_subject' => ['present', 'nullable', 'string'],
+            'description' => ['present', 'string'],
+            'encoded_id' => ['string'],
         ];
     }
 
@@ -85,6 +91,8 @@ class ZendeskTicketData extends Data
     #[\Override]
     public static function prepareForPipeline(array $properties): array
     {
+        self::refuseMissing($properties, ['subject', 'raw_subject', 'custom_status_id', 'requester_id', 'submitter_id', 'group_id']);
+
         $properties['original'] ??= $properties;
 
         return $properties;
