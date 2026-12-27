@@ -164,10 +164,15 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
             throw new RuntimeException('Postmark GET /server returned no usable server id; got '.get_debug_type($id).'.');
         }
 
+        $name = self::stringAt($server, 'Name');
+        if ($name === '') {
+            $name = null;
+        }
+
         return new AuthenticatedUser(
             id: (string) $id,
             username: null,
-            name: self::stringAt($server, 'Name'),
+            name: $name,
             email: null,
             raw: $server,
         );

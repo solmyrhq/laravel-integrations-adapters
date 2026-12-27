@@ -101,8 +101,9 @@ class PostmarkBounces extends PostmarkResource
     /**
      * Raw SMTP/source dump for a bounce, as returned by Postmark. Useful for
      * forensic debugging when the abbreviated `Details` field doesn't pin
-     * down the failure mode. Postmark may return null/empty for older
-     * bounces past their retention window.
+     * down the failure mode. Returns an empty string if Postmark has no source
+     * for the bounce, such as after its retention window, and null if the
+     * request fails.
      */
     public function dump(int $bounceId): ?string
     {
