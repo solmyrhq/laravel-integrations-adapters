@@ -34,6 +34,18 @@ class ZendeskCommentData extends Data
     ) {}
 
     /**
+     * Drops the inferred `required` rule: Zendesk can return an empty `metadata`.
+     *
+     * @return array<string, list<string>>
+     */
+    public static function rules(): array
+    {
+        return [
+            'metadata' => ['array'],
+        ];
+    }
+
+    /**
      * @param  array<mixed>  $properties
      * @return array<mixed>
      */

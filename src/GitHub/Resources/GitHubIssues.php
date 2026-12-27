@@ -6,6 +6,7 @@ namespace Integrations\Adapters\GitHub\Resources;
 
 use Github\Exception\RuntimeException;
 use Github\ResultPager;
+use Integrations\Adapters\Concerns\ReadsWriteResponses;
 use Integrations\Adapters\GitHub\Data\GitHubEventData;
 use Integrations\Adapters\GitHub\Data\GitHubIssueData;
 use Integrations\Adapters\GitHub\Enums\GitHubIssueStateReason;
@@ -15,6 +16,8 @@ use Integrations\RequestContext;
 
 class GitHubIssues extends GitHubResource
 {
+    use ReadsWriteResponses;
+
     /**
      * Create a new GitHub issue.
      *
@@ -25,6 +28,12 @@ class GitHubIssues extends GitHubResource
      * call with the same key. GitHub itself doesn't natively dedupe by
      * the header, so the local row is the only protection here. Pass
      * `null` (the default) to skip idempotency entirely.
+     *
+     * If GitHub creates the issue but its response cannot be hydrated, this
+     * reports a `SchemaDriftException` and returns an issue with the response's
+     * ID and number, the values that were sent, an empty author and empty URLs.
+     * `original` holds the response. If the ID or number is missing or invalid,
+     * this throws an exception. Both cases keep the idempotency key.
      *
      * @param  array<string>  $labels
      */
@@ -44,19 +53,34 @@ class GitHubIssues extends GitHubResource
                 $params['labels'] = $labels;
             }
 
-            /** @var array<string, mixed> $response */
             $response = $this->integration
                 ->at("repos/{$this->owner()}/{$this->repo()}/issues")
                 ->withData($params)
                 ->withIdempotencyKey($idempotencyKey)
-                ->post(function (RequestContext $ctx) use ($params): array {
+                ->post(function (RequestContext $ctx) use ($params): mixed {
                     $issue = $this->getIssueApi()->create($this->owner(), $this->repo(), $params);
                     $this->reportGitHubMetadata($ctx);
 
                     return $issue;
                 });
 
-            return GitHubIssueData::from($response);
+            $issue = $this->dataFromWrite(GitHubIssueData::class, $response, identifiers: ['id', 'number'], fallbacks: [
+                'node_id' => '',
+                'url' => '',
+                'html_url' => '',
+                'title' => $title,
+                'body' => $body,
+                'state' => 'open',
+                'labels' => array_map(static fn (string $label): array => ['name' => $label], array_values($labels)),
+                'user' => self::UNKNOWN_USER,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            if ($issue === null) {
+                throw new RuntimeException('GitHub created the issue, but its response does not identify it.');
+            }
+
+            return $issue;
         } catch (\Throwable $e) {
             if (str_contains($e->getMessage(), 'permission to create labels') && $labels !== []) {
                 $labelList = implode(', ', array_map(fn (string $l): string => "\"{$l}\"", $labels));

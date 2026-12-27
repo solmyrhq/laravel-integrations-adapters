@@ -10,11 +10,15 @@ use Github\Exception\RuntimeException;
 use Github\HttpClient\Builder;
 use GuzzleHttp\Psr7\Response;
 use Http\Mock\Client as MockHttpClient;
+use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Log;
 use Integrations\Adapters\GitHub\Data\GitHubCommentData;
 use Integrations\Adapters\GitHub\Data\GitHubIssueData;
 use Integrations\Adapters\GitHub\GitHubClient;
 use Integrations\Adapters\GitHub\GitHubProvider;
 use Integrations\Adapters\Tests\TestCase;
+use Integrations\Exceptions\IdempotencyConflict;
+use Integrations\Exceptions\SchemaDriftException;
 use Integrations\Testing\CreatesIntegration;
 
 class GitHubClientTest extends TestCase
@@ -354,5 +358,83 @@ class GitHubClientTest extends TestCase
 
         $this->assertInstanceOf(GitHubCommentData::class, $result);
         $this->assertSame('New comment', $result->body);
+    }
+
+    public function test_an_added_comment_is_returned_when_the_response_does_not_hydrate(): void
+    {
+        config(['app.debug' => false]);
+        Exceptions::fake();
+
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse($this->jsonResponse(['id' => 200, 'html_url' => 'https://github.com/acme/widgets/issues/42#issuecomment-200'], 201));
+
+        $result = $this->createClient($mockHttp)->comments()->add(42, 'New comment');
+
+        $this->assertInstanceOf(GitHubCommentData::class, $result);
+        $this->assertSame(200, $result->id);
+        $this->assertSame('New comment', $result->body);
+        $this->assertSame('', $result->html_url);
+        $this->assertSame(0, $result->user->id);
+        $this->assertSame('https://github.com/acme/widgets/issues/42#issuecomment-200', $result->original['html_url'] ?? null);
+        Exceptions::assertReported(SchemaDriftException::class);
+        Exceptions::assertReportedCount(1);
+    }
+
+    public function test_an_added_comment_that_the_response_does_not_identify_keeps_its_idempotency_key(): void
+    {
+        config(['app.debug' => false]);
+        Log::spy();
+
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse(new Response(201, ['Content-Type' => 'text/html'], '<html></html>'));
+
+        $client = $this->createClient($mockHttp);
+
+        $this->assertNull($client->comments()->add(42, 'New comment', 'comment:1'));
+        Log::shouldHaveReceived('warning')->withArgs(
+            static fn (string $message, array $context = []): bool => str_contains($message, 'does not identify') && $context === ['issue_number' => 42],
+        );
+
+        $this->expectException(IdempotencyConflict::class);
+        $client->comments()->add(42, 'New comment', 'comment:1');
+    }
+
+    public function test_a_created_issue_is_returned_when_the_response_does_not_hydrate(): void
+    {
+        Exceptions::fake();
+
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse($this->jsonResponse(array_merge($this->fakeIssue(), ['title' => 'Renamed', 'user' => null]), 201));
+
+        $issue = $this->createClient($mockHttp)->issues()->create('Test issue', 'Body text', ['bug']);
+
+        $this->assertSame(1, $issue->id);
+        $this->assertSame(42, $issue->number);
+        $this->assertSame('Test issue', $issue->title);
+        $this->assertSame('Body text', $issue->body);
+        $this->assertSame('open', $issue->state);
+        $this->assertSame([['name' => 'bug']], $issue->labels);
+        $this->assertSame('', $issue->user->login);
+        $this->assertSame('Renamed', $issue->original['title'] ?? null);
+        Exceptions::assertReported(SchemaDriftException::class);
+        Exceptions::assertReportedCount(1);
+    }
+
+    public function test_a_created_issue_that_the_response_does_not_identify_keeps_its_idempotency_key(): void
+    {
+        $mockHttp = new MockHttpClient;
+        $mockHttp->addResponse(new Response(201, ['Content-Type' => 'text/html'], '<html></html>'));
+
+        $issues = $this->createClient($mockHttp)->issues();
+
+        try {
+            $issues->create('Test issue', 'Body text', idempotencyKey: 'issue:1');
+            $this->fail('The issue has no number.');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('created the issue', $e->getMessage());
+        }
+
+        $this->expectException(IdempotencyConflict::class);
+        $issues->create('Test issue', 'Body text', idempotencyKey: 'issue:1');
     }
 }

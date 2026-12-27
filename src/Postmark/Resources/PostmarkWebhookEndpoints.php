@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Integrations\Adapters\Postmark\Resources;
 
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Integrations\Adapters\Concerns\ReadsWriteResponses;
 use Integrations\Adapters\Postmark\Data\PostmarkWebhookEndpointData;
 use Integrations\Adapters\Postmark\Data\PostmarkWebhookEndpointListResponse;
 use Integrations\Adapters\Postmark\PostmarkCredentials;
@@ -28,6 +30,8 @@ use function Safe\json_encode;
  */
 class PostmarkWebhookEndpoints extends PostmarkResource
 {
+    use ReadsWriteResponses;
+
     public function get(int $id): ?PostmarkWebhookEndpointData
     {
         return $this->executeWithErrorHandling(function () use ($id): PostmarkWebhookEndpointData {
@@ -91,6 +95,12 @@ class PostmarkWebhookEndpoints extends PostmarkResource
     }
 
     /**
+     * If Postmark creates the webhook but its response cannot be hydrated, this
+     * reports a `SchemaDriftException` and returns a webhook with the response's
+     * ID and the values that were sent. `original` holds the response. If the ID
+     * is missing or invalid, this logs a warning and returns null. Both cases
+     * keep the idempotency key.
+     *
      * @param  array{Username: string, Password: string}|null  $httpAuth
      * @param  array<int, array{Name: string, Value: string}>|null  $httpHeaders
      * @param  array<string, mixed>|null  $triggers  Postmark's nested triggers shape; pass null to inherit defaults
@@ -99,7 +109,7 @@ class PostmarkWebhookEndpoints extends PostmarkResource
     {
         $stream = $messageStream ?? $this->client->defaultMessageStream();
 
-        return $this->executeWithErrorHandling(function () use ($url, $stream, $httpAuth, $httpHeaders, $triggers, $idempotencyKey): PostmarkWebhookEndpointData {
+        return $this->executeWithErrorHandling(function () use ($url, $stream, $httpAuth, $httpHeaders, $triggers, $idempotencyKey): ?PostmarkWebhookEndpointData {
             $payload = array_filter([
                 'Url' => $url,
                 'MessageStream' => $stream,
@@ -108,9 +118,8 @@ class PostmarkWebhookEndpoints extends PostmarkResource
                 'Triggers' => $triggers,
             ], static fn (mixed $value): bool => $value !== null);
 
-            return $this->integration
+            $response = $this->integration
                 ->at('webhooks')
-                ->as(PostmarkWebhookEndpointData::class)
                 ->withData($payload)
                 ->withIdempotencyKey($idempotencyKey)
                 ->post(function () use ($payload): array {
@@ -127,6 +136,13 @@ class PostmarkWebhookEndpoints extends PostmarkResource
 
                     return self::arrayOrEmpty($body);
                 });
+
+            $endpoint = $this->dataFromWrite(PostmarkWebhookEndpointData::class, $response, identifiers: ['ID'], fallbacks: $payload);
+            if ($endpoint === null) {
+                Log::warning('Postmark created the webhook, but its response does not identify it.', ['message_stream' => $stream]);
+            }
+
+            return $endpoint;
         });
     }
 
