@@ -45,16 +45,19 @@ class PostmarkWebhookEndpoints extends PostmarkResource
     public function list(?string $messageStream = null): ?PostmarkWebhookEndpointListResponse
     {
         return $this->executeWithErrorHandling(function () use ($messageStream): PostmarkWebhookEndpointListResponse {
-            $endpoint = 'webhooks'.($messageStream !== null ? "?MessageStream={$messageStream}" : '');
+            $endpoint = 'webhooks';
+            $query = [];
+            if ($messageStream !== null) {
+                $endpoint = "webhooks?MessageStream={$messageStream}";
+                $query = ['MessageStream' => $messageStream];
+            }
 
             return $this->integration
                 ->at($endpoint)
                 ->as(PostmarkWebhookEndpointListResponse::class)
                 ->withData(['MessageStream' => $messageStream])
-                ->get(function () use ($messageStream): array {
+                ->get(function () use ($query): array {
                     $token = $this->serverToken();
-
-                    $query = $messageStream !== null ? ['MessageStream' => $messageStream] : [];
 
                     $body = Http::withHeaders([
                         'X-Postmark-Server-Token' => $token,
@@ -66,7 +69,7 @@ class PostmarkWebhookEndpoints extends PostmarkResource
                         ->throw()
                         ->json();
 
-                    return is_array($body) ? $body : [];
+                    return self::arrayOrEmpty($body);
                 });
         });
     }
@@ -122,9 +125,21 @@ class PostmarkWebhookEndpoints extends PostmarkResource
                         ->throw()
                         ->json();
 
-                    return is_array($body) ? $body : [];
+                    return self::arrayOrEmpty($body);
                 });
         });
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    private static function arrayOrEmpty(mixed $value): array
+    {
+        if (! is_array($value)) {
+            return [];
+        }
+
+        return $value;
     }
 
     private function serverToken(): string

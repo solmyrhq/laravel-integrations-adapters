@@ -52,8 +52,8 @@ class GitHubEventData extends Data
         $event = GitHubEventType::from($eventValue);
 
         $id = $properties['id'] ?? null;
-        $url = is_string($properties['url'] ?? null) ? $properties['url'] : '';
-        $nodeId = is_string($properties['node_id'] ?? null) ? $properties['node_id'] : '';
+        $url = self::stringAt($properties, 'url') ?? '';
+        $nodeId = self::stringAt($properties, 'node_id') ?? '';
         $source = $properties['source'] ?? null;
 
         $createdAt = $properties['created_at'] ?? null;
@@ -83,20 +83,39 @@ class GitHubEventData extends Data
      */
     private static function resolveCrossReference(array $source, string $createdAt, string $fallbackUrl, string $fallbackNodeId): array
     {
-        $sourceIssue = is_array($source['issue'] ?? null) ? $source['issue'] : [];
-        $sourceNumber = is_int($sourceIssue['number'] ?? null) ? $sourceIssue['number'] : 0;
-        $timestamp = Carbon::parse($createdAt)->timestamp;
+        $sourceIssue = $source['issue'] ?? null;
+        if (! is_array($sourceIssue)) {
+            $sourceIssue = [];
+        }
 
-        $url = is_string($sourceIssue['url'] ?? null) ? $sourceIssue['url'] : $fallbackUrl;
-        $nodeId = is_string($sourceIssue['node_id'] ?? null) ? $sourceIssue['node_id'] : $fallbackNodeId;
+        $sourceNumber = $sourceIssue['number'] ?? null;
+        if (! is_int($sourceNumber)) {
+            $sourceNumber = 0;
+        }
+
+        $timestamp = Carbon::parse($createdAt)->timestamp;
 
         return [
             'id' => "xref-{$sourceNumber}-{$timestamp}",
-            'url' => $url,
-            'node_id' => $nodeId,
-            'source_type' => is_string($source['type'] ?? null) ? $source['type'] : null,
+            'url' => self::stringAt($sourceIssue, 'url') ?? $fallbackUrl,
+            'node_id' => self::stringAt($sourceIssue, 'node_id') ?? $fallbackNodeId,
+            'source_type' => self::stringAt($source, 'type'),
             'source_number' => $sourceNumber,
         ];
+    }
+
+    /**
+     * @param  array<mixed>  $values
+     */
+    private static function stringAt(array $values, string $key): ?string
+    {
+        $value = $values[$key] ?? null;
+
+        if (! is_string($value)) {
+            return null;
+        }
+
+        return $value;
     }
 
     public function formatDescription(): string

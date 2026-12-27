@@ -17,6 +17,7 @@ use Integrations\Models\Integration;
 use Integrations\Sync\SyncItemEvent;
 use Integrations\Testing\CreatesIntegration;
 use Integrations\Testing\FakeSyncSession;
+use Psr\Http\Message\RequestInterface;
 
 class GitHubProviderSyncTest extends TestCase
 {
@@ -154,6 +155,72 @@ class GitHubProviderSyncTest extends TestCase
         $provider->syncIncremental($integration, $session);
 
         $session->assertNothingDispatched();
+    }
+
+    public function test_sync_incremental_fetches_each_missing_issue_once_in_the_order_of_the_comments_feed(): void
+    {
+        $integration = $this->createIntegrationModel();
+        $integration->updateSyncCursor('2026-06-01T12:00:00+00:00');
+
+        $mockHttp = new MockHttpClient;
+        $provider = $this->makeProviderWithMockedSdk($mockHttp, [
+            [],
+            [$this->fakeComment(9), $this->fakeComment(7), $this->fakeComment(9, ['id' => 910])],
+            $this->fakeIssue(['id' => 9, 'number' => 9]),
+            $this->fakeIssue(['id' => 7, 'number' => 7]),
+        ]);
+
+        $session = new FakeSyncSession($integration);
+        $provider->syncIncremental($integration, $session);
+
+        $session->assertDispatchedCount(2);
+        $this->assertSame(
+            ['/repos/acme/widgets/issues', '/repos/acme/widgets/issues/comments', '/repos/acme/widgets/issues/9', '/repos/acme/widgets/issues/7'],
+            array_map(static fn (RequestInterface $request): string => $request->getUri()->getPath(), $mockHttp->getRequests()),
+        );
+    }
+
+    public function test_sync_incremental_ignores_a_comment_that_names_no_issue(): void
+    {
+        $integration = $this->createIntegrationModel();
+        $integration->updateSyncCursor('2026-06-01T12:00:00+00:00');
+
+        $mockHttp = new MockHttpClient;
+        $provider = $this->makeProviderWithMockedSdk($mockHttp, [
+            [],
+            [
+                $this->fakeComment(9, ['issue_url' => null]),
+                $this->fakeComment(9, ['issue_url' => 'https://api.github.com/repos/acme/widgets/commits/9']),
+            ],
+        ]);
+
+        $session = new FakeSyncSession($integration);
+        $provider->syncIncremental($integration, $session);
+
+        $session->assertNothingDispatched();
+        $this->assertCount(2, $mockHttp->getRequests());
+    }
+
+    public function test_sync_incremental_recognises_a_listed_issue_whose_number_is_a_string(): void
+    {
+        $integration = $this->createIntegrationModel();
+        $integration->updateSyncCursor('2026-06-01T12:00:00+00:00');
+
+        $mockHttp = new MockHttpClient;
+        $provider = $this->makeProviderWithMockedSdk($mockHttp, [
+            [$this->fakeIssue(['id' => 7, 'number' => '7'])],
+            [$this->fakeComment(7)],
+        ]);
+
+        $session = new FakeSyncSession($integration);
+        $provider->syncIncremental($integration, $session);
+
+        $session->assertDispatchedCount(1);
+        $session->assertDispatched(
+            GitHubIssueSynced::class,
+            fn (SyncItemEvent $event, mixed $checkpoint, ?string $externalId): bool => $externalId === '7',
+        );
+        $this->assertCount(2, $mockHttp->getRequests());
     }
 
     public function test_a_first_sync_without_a_cursor_does_not_read_the_comments_feed(): void

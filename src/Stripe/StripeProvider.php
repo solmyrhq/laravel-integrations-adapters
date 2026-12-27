@@ -56,7 +56,11 @@ class StripeProvider implements ClassifiesFailures, DeclaresRateLimit, HandlesWe
         if ($e instanceof ApiErrorException) {
             $status = $e->getHttpStatus();
 
-            return $status !== null ? FailureClass::fromStatus($status) : FailureClass::Unknown;
+            if ($status === null) {
+                return FailureClass::Unknown;
+            }
+
+            return FailureClass::fromStatus($status);
         }
 
         return null;
@@ -251,7 +255,11 @@ class StripeProvider implements ClassifiesFailures, DeclaresRateLimit, HandlesWe
     {
         $value = $payload[$key] ?? null;
 
-        return is_string($value) && $value !== '' ? $value : null;
+        if (! is_string($value) || $value === '') {
+            return null;
+        }
+
+        return $value;
     }
 
     /**

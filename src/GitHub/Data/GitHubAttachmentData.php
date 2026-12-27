@@ -67,15 +67,20 @@ class GitHubAttachmentData extends Data
 
     private static function extractFromImage(\DOMElement $img, string $bodyHtml, string $bodyPlain): ?self
     {
-        $canonicalSrc = $img->getAttribute('data-canonical-src');
-        $authenticatedUrl = $canonicalSrc !== '' ? $canonicalSrc : $img->getAttribute('src');
+        $authenticatedUrl = $img->getAttribute('data-canonical-src');
+        if ($authenticatedUrl === '') {
+            $authenticatedUrl = $img->getAttribute('src');
+        }
 
         if ($authenticatedUrl === '') {
             return null;
         }
 
-        $alt = $img->getAttribute('alt');
-        $altText = $alt !== '' ? $alt : null;
+        $altText = $img->getAttribute('alt');
+        if ($altText === '') {
+            $altText = null;
+        }
+
         $original = [
             'body_html' => $bodyHtml,
             'body_plain' => $bodyPlain,

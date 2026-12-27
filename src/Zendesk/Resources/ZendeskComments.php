@@ -41,7 +41,11 @@ class ZendeskComments extends ZendeskResource
                 $callback($comment);
             }
 
-            $cursor = $response->meta->has_more ? $response->meta->after_cursor : null;
+            $cursor = null;
+            if ($response->meta->has_more) {
+                $cursor = $response->meta->after_cursor;
+            }
+
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
             }
@@ -146,10 +150,14 @@ class ZendeskComments extends ZendeskResource
                         ],
                     ]);
 
-                    return $response instanceof stdClass ? $this->commentDataFromResponse($response) : null;
+                    return $this->commentDataFromResponse($response);
                 });
 
-            return $result instanceof ZendeskCommentData ? $result : null;
+            if (! $result instanceof ZendeskCommentData) {
+                return null;
+            }
+
+            return $result;
         });
     }
 
@@ -172,15 +180,23 @@ class ZendeskComments extends ZendeskResource
                         ],
                     ]);
 
-                    return $response instanceof stdClass ? $this->commentDataFromResponse($response) : null;
+                    return $this->commentDataFromResponse($response);
                 });
 
-            return $result instanceof ZendeskCommentData ? $result : null;
+            if (! $result instanceof ZendeskCommentData) {
+                return null;
+            }
+
+            return $result;
         });
     }
 
-    private function commentDataFromResponse(stdClass $response): ?ZendeskCommentData
+    private function commentDataFromResponse(mixed $response): ?ZendeskCommentData
     {
+        if (! $response instanceof stdClass) {
+            return null;
+        }
+
         $audit = $response->audit ?? null;
         if (! $audit instanceof stdClass) {
             return null;
@@ -219,13 +235,21 @@ class ZendeskComments extends ZendeskResource
 
         $commentArray['audit_id'] = $auditId;
         $commentArray['created_at'] ??= $audit->created_at ?? null;
-        $commentArray['metadata'] ??= is_object($audit->metadata ?? null)
-            ? json_decode(json_encode($audit->metadata), true)
-            : [];
-        $commentArray['via'] ??= is_object($audit->via ?? null)
-            ? json_decode(json_encode($audit->via), true)
-            : ['channel' => 'api', 'source' => []];
+        $commentArray['metadata'] ??= self::decodeObject($audit->metadata ?? null, default: []);
+        $commentArray['via'] ??= self::decodeObject($audit->via ?? null, default: ['channel' => 'api', 'source' => []]);
 
         return ZendeskCommentData::from($commentArray);
+    }
+
+    /**
+     * @param  array<string, mixed>  $default
+     */
+    private static function decodeObject(mixed $value, array $default): mixed
+    {
+        if (! is_object($value)) {
+            return $default;
+        }
+
+        return json_decode(json_encode($value), true);
     }
 }

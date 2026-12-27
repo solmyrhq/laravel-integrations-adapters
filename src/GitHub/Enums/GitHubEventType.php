@@ -135,7 +135,11 @@ enum GitHubEventType: string
 
     private static function prefixIfNotEmpty(string $prefix, string $value): string
     {
-        return $value !== '' ? $prefix.$value : '';
+        if ($value === '') {
+            return '';
+        }
+
+        return $prefix.$value;
     }
 
     /** @param array<string, mixed>|null $eventData */
