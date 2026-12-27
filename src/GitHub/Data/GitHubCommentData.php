@@ -42,8 +42,8 @@ class GitHubCommentData extends Data
     {
         $properties['original'] ??= $properties;
 
-        $body = is_string($properties['body'] ?? null) ? $properties['body'] : '';
-        $bodyHtml = is_string($properties['body_html'] ?? null) ? $properties['body_html'] : '';
+        $body = self::stringAt($properties, 'body') ?? '';
+        $bodyHtml = self::stringAt($properties, 'body_html') ?? '';
 
         $properties['attachments'] = GitHubAttachmentData::extractFromContent($bodyHtml, $body)
             ->map(fn (GitHubAttachmentData $a) => $a->toArray())
@@ -51,5 +51,19 @@ class GitHubCommentData extends Data
         $properties['body'] = $body;
 
         return $properties;
+    }
+
+    /**
+     * @param  array<mixed>  $properties
+     */
+    private static function stringAt(array $properties, string $key): ?string
+    {
+        $value = $properties[$key] ?? null;
+
+        if (! is_string($value)) {
+            return null;
+        }
+
+        return $value;
     }
 }

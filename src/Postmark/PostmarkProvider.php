@@ -164,12 +164,10 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
             throw new RuntimeException('Postmark GET /server returned no usable server id; got '.get_debug_type($id).'.');
         }
 
-        $name = $server['Name'] ?? null;
-
         return new AuthenticatedUser(
             id: (string) $id,
             username: null,
-            name: is_string($name) ? $name : null,
+            name: self::stringAt($server, 'Name'),
             email: null,
             raw: $server,
         );
@@ -220,11 +218,7 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
     #[\Override]
     public function resolveWebhookEvent(Request $request): ?string
     {
-        $payload = $this->decodePayload($request);
-
-        $type = $payload['RecordType'] ?? null;
-
-        return is_string($type) ? $type : null;
+        return self::stringAt($this->decodePayload($request), 'RecordType');
     }
 
     /**
@@ -256,8 +250,8 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
     {
         $payload = $this->decodePayload($request);
 
-        $rawType = is_string($payload['RecordType'] ?? null) ? $payload['RecordType'] : 'unknown';
-        $messageId = is_string($payload['MessageID'] ?? null) ? $payload['MessageID'] : '';
+        $rawType = self::stringAt($payload, 'RecordType') ?? 'unknown';
+        $messageId = self::stringAt($payload, 'MessageID') ?? '';
 
         PostmarkWebhookReceived::dispatch($integration, $rawType, $messageId, $payload);
 
@@ -291,10 +285,10 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
      */
     public static function registerMailerOverride(): void
     {
-        $applied = false;
+        app()->resolving('mail.manager', function (): void {
+            static $applied = false;
 
-        app()->resolving('mail.manager', function () use (&$applied): void {
-            if ($applied) {
+            if ($applied === true) {
                 return;
             }
             $applied = true;
@@ -350,7 +344,10 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
             ));
         }
 
-        $stream = $metadata instanceof PostmarkMetadata ? $metadata->message_stream : 'outbound';
+        $stream = 'outbound';
+        if ($metadata instanceof PostmarkMetadata) {
+            $stream = $metadata->message_stream;
+        }
 
         config([
             'services.postmark.token' => $credentials->server_token,
@@ -398,6 +395,20 @@ class PostmarkProvider implements ClassifiesFailures, HandlesWebhooks, HasHealth
         };
 
         event($event);
+    }
+
+    /**
+     * @param  array<string, mixed>  $values
+     */
+    private static function stringAt(array $values, string $key): ?string
+    {
+        $value = $values[$key] ?? null;
+
+        if (! is_string($value)) {
+            return null;
+        }
+
+        return $value;
     }
 
     /**

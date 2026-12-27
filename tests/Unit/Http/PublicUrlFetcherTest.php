@@ -647,6 +647,67 @@ class PublicUrlFetcherTest extends TestCase
         $this->assertArrayNotHasKey(CURLOPT_RESOLVE, $this->fetches[0]['curl']);
     }
 
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function publicLiteralAddresses(): array
+    {
+        return [
+            'IPv4' => ['https://93.184.215.14/a'],
+            'IPv6' => ['https://[2606:2800:220:1::]/a'],
+        ];
+    }
+
+    #[DataProvider('publicLiteralAddresses')]
+    public function test_it_fetches_from_a_public_literal_address_without_a_dns_lookup(string $url): void
+    {
+        $resolver = $this->fakeFetches(dns: [], responses: [$url => Http::response('ok')]);
+
+        $this->assertSame('ok', $this->fetcher()->get($url)->body());
+
+        $this->assertSame([], $resolver->lookups);
+        $this->assertSame([CURLOPT_FRESH_CONNECT => true, CURLOPT_FORBID_REUSE => true], $this->fetches[0]['curl']);
+    }
+
+    #[DataProvider('nonGlobalAddresses')]
+    public function test_it_refuses_a_literal_address_that_is_not_global(string $ip): void
+    {
+        $host = str_contains($ip, ':') ? "[{$ip}]" : $ip;
+        $resolver = $this->fakeFetches(dns: [], responses: []);
+
+        $this->assertBlocked(fn () => $this->fetcher()->get("https://{$host}/a"));
+
+        $this->assertSame([], $resolver->lookups);
+        $this->assertSame([], $this->fetches);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function defaultPorts(): array
+    {
+        return [
+            'https' => ['https://files.example/a', '443'],
+            'http' => ['http://files.example/a', '80'],
+        ];
+    }
+
+    #[DataProvider('defaultPorts')]
+    public function test_it_pins_every_address_on_the_default_port_of_the_scheme(string $url, string $port): void
+    {
+        $this->fakeFetches(
+            dns: ['files.example' => ['93.184.215.14', '2606:2800:220:1::']],
+            responses: [$url => Http::response('ok')],
+        );
+
+        $this->fetcher()->get($url);
+
+        $this->assertSame(
+            ["files.example:{$port}:93.184.215.14,[2606:2800:220:1::]"],
+            $this->fetches[0]['curl'][CURLOPT_RESOLVE],
+        );
+    }
+
     public function test_it_pins_a_non_default_port(): void
     {
         $this->fakeFetches(

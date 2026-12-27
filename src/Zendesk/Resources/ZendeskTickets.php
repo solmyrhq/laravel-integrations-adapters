@@ -24,9 +24,8 @@ class ZendeskTickets extends ZendeskResource
                 ->as(ZendeskTicketData::class)
                 ->get(function () use ($ticketId): ?stdClass {
                     $response = $this->sdk()->tickets()->find($ticketId);
-                    $ticket = $response->ticket ?? null;
 
-                    return $ticket instanceof stdClass ? $ticket : null;
+                    return self::objectOrNull($response->ticket ?? null);
                 });
         });
     }
@@ -48,9 +47,8 @@ class ZendeskTickets extends ZendeskResource
                 ->withIdempotencyKey($idempotencyKey)
                 ->put(function () use ($ticketId): ?stdClass {
                     $response = $this->sdk()->tickets()->update($ticketId, ['status' => ZendeskStatus::Solved->value]);
-                    $ticket = $response->ticket ?? null;
 
-                    return $ticket instanceof stdClass ? $ticket : null;
+                    return self::objectOrNull($response->ticket ?? null);
                 });
         });
     }
@@ -68,9 +66,8 @@ class ZendeskTickets extends ZendeskResource
                 ->withIdempotencyKey($idempotencyKey)
                 ->put(function () use ($ticketId): ?stdClass {
                     $response = $this->sdk()->tickets()->update($ticketId, ['status' => ZendeskStatus::Open->value]);
-                    $ticket = $response->ticket ?? null;
 
-                    return $ticket instanceof stdClass ? $ticket : null;
+                    return self::objectOrNull($response->ticket ?? null);
                 });
         });
     }
@@ -205,8 +202,7 @@ class ZendeskTickets extends ZendeskResource
     private function dispatchTickets(Collection $tickets, Collection $users, callable $callback): void
     {
         foreach ($tickets as $ticket) {
-            $user = $users[$ticket->requester_id] ?? null;
-            $callback($ticket, $user instanceof ZendeskUserData ? $user : null);
+            $callback($ticket, self::requesterOf($ticket, $users));
         }
     }
 
@@ -224,8 +220,30 @@ class ZendeskTickets extends ZendeskResource
                 continue;
             }
 
-            $user = $users[$ticket->requester_id] ?? null;
-            $callback($ticket, $user instanceof ZendeskUserData ? $user : null);
+            $callback($ticket, self::requesterOf($ticket, $users));
         }
+    }
+
+    /**
+     * @param  Collection<int|string, ZendeskUserData>  $users
+     */
+    private static function requesterOf(ZendeskTicketData $ticket, Collection $users): ?ZendeskUserData
+    {
+        $user = $users[$ticket->requester_id] ?? null;
+
+        if (! $user instanceof ZendeskUserData) {
+            return null;
+        }
+
+        return $user;
+    }
+
+    private static function objectOrNull(mixed $value): ?stdClass
+    {
+        if (! $value instanceof stdClass) {
+            return null;
+        }
+
+        return $value;
     }
 }

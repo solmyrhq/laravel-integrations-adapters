@@ -8,6 +8,7 @@ use Github\Exception\ApiLimitExceedException;
 use Github\Exception\RuntimeException as GitHubRuntimeException;
 use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Integrations\Adapters\GitHub\Data\GitHubIssueData;
@@ -173,17 +174,17 @@ class GitHubProvider implements ClassifiesFailures, CustomizesRetry, HasHealthCh
      */
     private function enumerate(GitHubClient $client, Integration $integration, SyncSession $session, Carbon $since): array
     {
-        $listed = [];
+        $listed = new Collection;
 
-        $client->issues()->since($since, function (array $issue) use ($integration, $session, &$listed): void {
+        $client->issues()->since($since, function (array $issue) use ($integration, $session, $listed): void {
             $number = $this->dispatchIssue($integration, $session, $issue);
 
             if ($number !== null) {
-                $listed[$number] = true;
+                $listed->put($number, true);
             }
         });
 
-        return $listed;
+        return $listed->all();
     }
 
     /**
@@ -202,17 +203,17 @@ class GitHubProvider implements ClassifiesFailures, CustomizesRetry, HasHealthCh
         Carbon $since,
         array $listed,
     ): void {
-        $missing = [];
+        $missing = new Collection;
 
-        $client->comments()->since($since, function (array $comment) use ($listed, &$missing): void {
+        $client->comments()->since($since, function (array $comment) use ($listed, $missing): void {
             $number = self::issueNumberOfComment($comment);
 
             if ($number !== null && ! array_key_exists($number, $listed)) {
-                $missing[$number] = true;
+                $missing->put($number, true);
             }
         });
 
-        foreach (array_keys($missing) as $number) {
+        foreach ($missing->keys() as $number) {
             $issue = $client->issues()->get($number);
 
             if ($issue === null || array_key_exists('pull_request', $issue)) {
@@ -237,9 +238,7 @@ class GitHubProvider implements ClassifiesFailures, CustomizesRetry, HasHealthCh
     {
         $issueData = GitHubIssueData::from($issue);
         $updatedAt = self::parseTimestamp($issue['updated_at'] ?? null);
-        $number = array_key_exists('number', $issue) && (is_int($issue['number']) || is_string($issue['number']))
-            ? (string) $issue['number']
-            : null;
+        $number = self::numberOfIssue($issue);
 
         $session->dispatch(
             new GitHubIssueSynced($integration, $issueData),
@@ -247,7 +246,25 @@ class GitHubProvider implements ClassifiesFailures, CustomizesRetry, HasHealthCh
             externalId: $number,
         );
 
-        return $number !== null && ctype_digit($number) ? (int) $number : null;
+        if ($number === null || ! ctype_digit($number)) {
+            return null;
+        }
+
+        return (int) $number;
+    }
+
+    /**
+     * @param  array<string, mixed>  $issue
+     */
+    private static function numberOfIssue(array $issue): ?string
+    {
+        $number = $issue['number'] ?? null;
+
+        if (! is_int($number) && ! is_string($number)) {
+            return null;
+        }
+
+        return (string) $number;
     }
 
     /**
@@ -269,7 +286,11 @@ class GitHubProvider implements ClassifiesFailures, CustomizesRetry, HasHealthCh
 
         $digits = $matches[1] ?? null;
 
-        return is_string($digits) ? (int) $digits : null;
+        if (! is_string($digits)) {
+            return null;
+        }
+
+        return (int) $digits;
     }
 
     /**

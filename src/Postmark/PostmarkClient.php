@@ -105,7 +105,11 @@ class PostmarkClient
     {
         $metadata = $this->integration->metadata;
 
-        return $metadata instanceof PostmarkMetadata ? $metadata->message_stream : 'outbound';
+        if (! $metadata instanceof PostmarkMetadata) {
+            return 'outbound';
+        }
+
+        return $metadata->message_stream;
     }
 
     private function boot(): void

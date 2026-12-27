@@ -45,7 +45,11 @@ class CanonicalUrl
 
     private static function host(string $host): string
     {
-        $canonical = str_starts_with($host, '[') ? self::ipv6($host) : self::name($host);
+        if (str_starts_with($host, '[')) {
+            $canonical = self::ipv6($host);
+        } else {
+            $canonical = self::name($host);
+        }
 
         if ($canonical === null) {
             throw new RuntimeException("Refusing to fetch a URL whose host is not a hostname or an IP address: {$host}");
@@ -56,7 +60,11 @@ class CanonicalUrl
 
     private static function ipv6(string $host): ?string
     {
-        $ip = str_ends_with($host, ']') ? mb_substr($host, 1, -1) : '';
+        if (! str_ends_with($host, ']')) {
+            return null;
+        }
+
+        $ip = mb_substr($host, 1, -1);
 
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
             return null;
@@ -67,7 +75,11 @@ class CanonicalUrl
 
     private static function name(string $host): ?string
     {
-        $name = str_ends_with($host, '.') ? mb_substr($host, 0, -1) : $host;
+        $name = $host;
+        if (str_ends_with($host, '.')) {
+            $name = mb_substr($host, 0, -1);
+        }
+
         if ($name === '') {
             return null;
         }
@@ -79,8 +91,10 @@ class CanonicalUrl
         }
 
         $labels = explode('.', $ascii);
-        if (preg_match(self::NUMERIC_LABEL, array_pop($labels)) === 1) {
-            return filter_var($ascii, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false ? $ascii : null;
+        $endsInNumber = preg_match(self::NUMERIC_LABEL, array_pop($labels)) === 1;
+
+        if ($endsInNumber && filter_var($ascii, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            return null;
         }
 
         return $ascii;

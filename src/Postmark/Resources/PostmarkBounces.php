@@ -111,12 +111,20 @@ class PostmarkBounces extends PostmarkResource
                 ->at("bounces/{$bounceId}/dump")
                 ->get(function () use ($bounceId): ?string {
                     $dump = $this->sdk()->getBounceDump($bounceId);
-                    $body = $dump->Body ?? null;
 
-                    return is_string($body) ? $body : null;
+                    return self::stringOrNull($dump->Body ?? null);
                 });
 
-            return is_string($result) ? $result : null;
+            return self::stringOrNull($result);
         });
+    }
+
+    private static function stringOrNull(mixed $value): ?string
+    {
+        if (! is_string($value)) {
+            return null;
+        }
+
+        return $value;
     }
 }

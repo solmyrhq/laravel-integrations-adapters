@@ -25,12 +25,20 @@ class GitHubUsers extends GitHubResource
                 $result = $this->currentUserApi()->show();
                 $this->reportGitHubMetadata($ctx);
 
-                if (! is_array($result)) {
-                    throw new RuntimeException('Expected an array from GitHub GET /user, got '.get_debug_type($result).'.');
-                }
-
-                return $result;
+                return self::userFields($result);
             });
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    private static function userFields(mixed $content): array
+    {
+        if (! is_array($content)) {
+            throw new RuntimeException('Expected an array from GitHub GET /user, got '.get_debug_type($content).'.');
+        }
+
+        return $content;
     }
 
     private function currentUserApi(): CurrentUser

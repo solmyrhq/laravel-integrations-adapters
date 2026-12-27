@@ -113,6 +113,79 @@ class PostmarkMailerOverrideTest extends TestCase
         $this->assertSame('srv-active', config('services.postmark.token'));
     }
 
+    public function test_the_auto_path_runs_once_so_it_does_not_replace_a_later_choice(): void
+    {
+        $this->setBaselineMailConfig();
+
+        $this->createIntegration(
+            providerKey: 'postmark',
+            providerClass: PostmarkProvider::class,
+            credentials: ['server_token' => 'srv-single'],
+        );
+
+        app('mail.manager');
+        $this->assertSame('srv-single', config('services.postmark.token'));
+
+        config(['services.postmark.token' => 'srv-chosen-later']);
+        app()->forgetInstance('mail.manager');
+        app('mail.manager');
+
+        $this->assertSame('srv-chosen-later', config('services.postmark.token'));
+    }
+
+    public function test_the_auto_path_does_not_try_again_after_it_found_no_integration(): void
+    {
+        $this->setBaselineMailConfig(preExisting: 'env-token');
+
+        app('mail.manager');
+
+        $this->createIntegration(
+            providerKey: 'postmark',
+            providerClass: PostmarkProvider::class,
+            credentials: ['server_token' => 'srv-late'],
+        );
+        app()->forgetInstance('mail.manager');
+        app('mail.manager');
+
+        $this->assertSame('env-token', config('services.postmark.token'));
+    }
+
+    public function test_each_registration_applies_its_config_once(): void
+    {
+        $this->setBaselineMailConfig();
+
+        $this->createIntegration(
+            providerKey: 'postmark',
+            providerClass: PostmarkProvider::class,
+            credentials: ['server_token' => 'srv-single'],
+        );
+
+        app('mail.manager');
+        config(['services.postmark.token' => 'srv-chosen-later']);
+
+        PostmarkProvider::registerMailerOverride();
+        app()->forgetInstance('mail.manager');
+        app('mail.manager');
+
+        $this->assertSame('srv-single', config('services.postmark.token'));
+    }
+
+    public function test_use_for_mail_uses_the_outbound_stream_without_metadata(): void
+    {
+        $this->setBaselineMailConfig();
+
+        $integration = $this->createIntegration(
+            providerKey: 'postmark',
+            providerClass: PostmarkProvider::class,
+            credentials: ['server_token' => 'srv-tenant-1'],
+        );
+
+        (new PostmarkProvider)->useForMail($integration);
+
+        $this->assertSame('outbound', config('services.postmark.message_stream_id'));
+        $this->assertSame('outbound', config('mail.mailers.postmark.message_stream_id'));
+    }
+
     public function test_use_for_mail_applies_config_for_the_given_integration(): void
     {
         $this->setBaselineMailConfig(preExisting: 'env-token');
