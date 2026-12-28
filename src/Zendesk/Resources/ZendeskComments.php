@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Log;
 use Integrations\Adapters\Concerns\ReadsWriteResponses;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentData;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentPageResponse;
-use Integrations\Adapters\Zendesk\Data\ZendeskSearchResponse;
+use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdExportResponse;
 use Integrations\Adapters\Zendesk\ZendeskResource;
 use InvalidArgumentException;
 use stdClass;
@@ -35,6 +35,7 @@ class ZendeskComments extends ZendeskResource
     {
         /** @var array<string, mixed> $params */
         $params = ['page[size]' => 100];
+        $usedCursors = [];
 
         do {
             $response = $this->integration
@@ -47,13 +48,10 @@ class ZendeskComments extends ZendeskResource
                 $callback($comment);
             }
 
-            $cursor = null;
-            if ($response->meta->has_more) {
-                $cursor = $response->meta->after_cursor;
-            }
-
+            $cursor = $response->meta->nextCursor($usedCursors);
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
+                $usedCursors[] = $cursor;
             }
         } while ($cursor !== null);
     }
@@ -88,49 +86,50 @@ class ZendeskComments extends ZendeskResource
     private function searchRecentlyUpdatedTicketIds(int $lookbackDays): Collection
     {
         $cutoff = now()->subDays($lookbackDays)->format('Y-m-d');
-        $page = 1;
-        $originalBasePath = $this->sdk()->getApiBasePath();
+        $params = ['filter[type]' => 'ticket', 'query' => "updated>{$cutoff}", 'page[size]' => 100];
 
         /** @var Collection<int, int> $ticketIds */
         $ticketIds = new Collection;
+        $usedCursors = [];
 
-        try {
-            do {
-                $this->sdk()->setApiBasePath('api/v2/');
+        do {
+            $response = $this->integration
+                ->at('search/export')
+                ->as(ZendeskTicketIdExportResponse::class)
+                ->withData($params)
+                ->get(fn (): mixed => $this->exportSearch($params));
 
-                $response = $this->integration
-                    ->at("search.json?page={$page}")
-                    ->as(ZendeskSearchResponse::class)
-                    ->withData(['query' => "type:ticket updated>{$cutoff}", 'page' => $page])
-                    ->get(fn () => self::decodeSdkResponse(Http::send(
-                        $this->sdk(),
-                        'search.json',
-                        [
-                            'queryParams' => [
-                                'query' => "type:ticket updated>{$cutoff}",
-                                'sort_by' => 'updated_at',
-                                'sort_order' => 'desc',
-                                'page' => $page,
-                            ],
-                        ]
-                    )));
+            foreach ($response->results as $ticket) {
+                $ticketIds->push($ticket->id);
+            }
 
-                if ($response->results->isEmpty()) {
-                    break;
-                }
-
-                foreach ($response->results as $ticket) {
-                    $ticketIds->push($ticket->id);
-                }
-
-                $hasNextPage = $response->next_page !== null;
-                $page++;
-            } while ($hasNextPage);
-        } finally {
-            $this->sdk()->setApiBasePath($originalBasePath);
-        }
+            $cursor = $response->meta->nextCursor($usedCursors);
+            if ($cursor !== null) {
+                $params['page[after]'] = $cursor;
+                $usedCursors[] = $cursor;
+            }
+        } while ($cursor !== null);
 
         return $ticketIds->unique()->values();
+    }
+
+    /**
+     * Uses Zendesk's search export because its normal search returns at most
+     * 1,000 results.
+     *
+     * @param  array<string, int|string>  $params
+     */
+    private function exportSearch(array $params): mixed
+    {
+        $sdk = $this->sdk();
+        $originalBasePath = $sdk->getApiBasePath();
+        $sdk->setApiBasePath('api/v2/');
+
+        try {
+            return self::decodeSdkResponse(Http::send($sdk, 'search/export', ['queryParams' => $params]));
+        } finally {
+            $sdk->setApiBasePath($originalBasePath);
+        }
     }
 
     /**
@@ -143,10 +142,10 @@ class ZendeskComments extends ZendeskResource
      *
      * If Zendesk accepts the comment but its response cannot be hydrated, this
      * reports a `SchemaDriftException` and returns a comment with the response's
-     * ID, the text that was sent and no attachments. `author_id` and `audit_id`
-     * are 0 if the response has no valid value for them. `original` holds the
-     * comment from the response. If the ID is missing or invalid, this logs a
-     * warning and returns null. Both cases keep the idempotency key.
+     * ID, the text that was sent and no attachments. `author_id` is null and
+     * `audit_id` is 0 if the response has no valid value for them. `original`
+     * holds the comment from the response. If the ID is missing or invalid, this
+     * logs a warning and returns null. Both cases keep the idempotency key.
      */
     public function add(int $ticketId, string $comment, ?string $idempotencyKey = null): ?ZendeskCommentData
     {
@@ -233,7 +232,11 @@ class ZendeskComments extends ZendeskResource
         $defaultVia = ['channel' => 'api', 'source' => []];
 
         $commentArray['audit_id'] = $audit->id ?? $commentArray['audit_id'] ?? null;
-        $commentArray['author_id'] ??= $audit->author_id ?? null;
+        $auditAuthorId = $audit->author_id ?? null;
+        // The audit's author can be a different person, so a null author stays null.
+        if ($auditAuthorId !== null && ! array_key_exists('author_id', $commentArray)) {
+            $commentArray['author_id'] = $auditAuthorId;
+        }
         $commentArray['created_at'] ??= $audit->created_at ?? null;
         $commentArray['plain_body'] ??= $commentArray['body'] ?? null;
         $commentArray['metadata'] ??= self::decodeObject($audit->metadata ?? null, default: []);
@@ -241,8 +244,8 @@ class ZendeskComments extends ZendeskResource
 
         return $this->dataFromWrite(ZendeskCommentData::class, $commentArray, identifiers: ['id'], fallbacks: [
             'type' => 'Comment',
-            'author_id' => self::intOrZero($commentArray['author_id']),
-            'audit_id' => self::intOrZero($commentArray['audit_id']),
+            'author_id' => self::intOrNull($commentArray['author_id'] ?? null),
+            'audit_id' => self::intOrNull($commentArray['audit_id']) ?? 0,
             'body' => $body,
             'html_body' => e($body),
             'plain_body' => $body,
@@ -253,10 +256,10 @@ class ZendeskComments extends ZendeskResource
         ]);
     }
 
-    private static function intOrZero(mixed $value): int
+    private static function intOrNull(mixed $value): ?int
     {
         if (! is_int($value)) {
-            return 0;
+            return null;
         }
 
         return $value;

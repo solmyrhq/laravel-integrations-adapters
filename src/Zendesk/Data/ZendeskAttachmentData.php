@@ -29,4 +29,16 @@ class ZendeskAttachmentData extends Data
         public readonly ?array $thumbnails = null,
         public readonly ?array $original = null,
     ) {}
+
+    /**
+     * Drops the inferred `required` rule, which rejects the empty default of `malware_scan_result`.
+     *
+     * @return array<string, list<string>>
+     */
+    public static function rules(): array
+    {
+        return [
+            'malware_scan_result' => ['string'],
+        ];
+    }
 }
