@@ -15,13 +15,9 @@ class ZendeskPaginationMeta extends Data
     ) {}
 
     /**
-     * Returns the cursor for the next page, or null on the last page. Throws if
-     * there is a next page but its cursor is missing, blank or the same as
-     * `$currentCursor`.
-     *
-     * @param  string|null  $currentCursor  the cursor that this page was requested with, or null for the first page
+     * @param  list<string>  $usedCursors  including the cursor that this page was requested with
      */
-    public function nextCursor(?string $currentCursor): ?string
+    public function nextCursor(array $usedCursors): ?string
     {
         if (! $this->has_more) {
             return null;
@@ -31,8 +27,8 @@ class ZendeskPaginationMeta extends Data
             throw new RuntimeException('Zendesk has more results but gave no cursor for them, so these are incomplete.');
         }
 
-        if ($this->after_cursor === $currentCursor) {
-            throw new RuntimeException('Zendesk has more results but gave the same cursor again, so these are incomplete.');
+        if (in_array($this->after_cursor, $usedCursors, true)) {
+            throw new RuntimeException('Zendesk has more results but repeated a cursor, so these are incomplete.');
         }
 
         return $this->after_cursor;

@@ -415,17 +415,20 @@ class ZendeskCommentsTest extends TestCase
         $this->assertCount(1, $this->sent);
     }
 
-    public function test_listing_comments_throws_when_the_cursor_does_not_move(): void
+    /**
+     * @param  list<string>  $cursors
+     */
+    #[TestWith([['cursor-2', 'cursor-2']])]
+    #[TestWith([['cursor-2', 'cursor-3', 'cursor-2']])]
+    public function test_listing_comments_throws_when_zendesk_repeats_a_cursor(array $cursors): void
     {
-        $page = ['comments' => [$this->fakeComment(1)], 'meta' => ['has_more' => true, 'after_cursor' => 'cursor-2']];
-        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
-            $this->jsonResponse($page),
-            $this->jsonResponse($page),
-            $this->jsonResponse($page),
-        ])));
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler(array_map(
+            fn (string $cursor): Response => $this->jsonResponse(['comments' => [$this->fakeComment(1)], 'meta' => ['has_more' => true, 'after_cursor' => $cursor]]),
+            [...$cursors, 'cursor-4'],
+        ))));
 
-        $this->assertThrows(fn () => $client->comments()->list(123, function (): void {}), \RuntimeException::class, 'same cursor');
-        $this->assertCount(2, $this->sent);
+        $this->assertThrows(fn () => $client->comments()->list(123, function (): void {}), \RuntimeException::class, 'repeated a cursor');
+        $this->assertCount(count($cursors), $this->sent);
     }
 
     #[TestWith([''])]
@@ -441,16 +444,20 @@ class ZendeskCommentsTest extends TestCase
         $this->assertCount(1, $this->sent);
     }
 
-    public function test_comments_newer_than_throws_when_the_cursor_of_the_ticket_search_does_not_move(): void
+    /**
+     * @param  list<string>  $cursors
+     */
+    #[TestWith([['cursor-2', 'cursor-2']])]
+    #[TestWith([['cursor-2', 'cursor-3', 'cursor-2']])]
+    public function test_comments_newer_than_throws_when_zendesk_repeats_a_cursor_of_the_ticket_search(array $cursors): void
     {
-        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
-            $this->searchPage([$this->fakeTicket()], 'cursor-2'),
-            $this->searchPage([$this->fakeTicket()], 'cursor-2'),
-            $this->searchPage([$this->fakeTicket()], 'cursor-2'),
-        ])));
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler(array_map(
+            fn (string $cursor): Response => $this->searchPage([$this->fakeTicket()], $cursor),
+            [...$cursors, 'cursor-4'],
+        ))));
 
-        $this->assertThrows(fn () => $client->comments()->newerThan(100, function (): void {}), \RuntimeException::class, 'same cursor');
-        $this->assertCount(2, $this->sent);
+        $this->assertThrows(fn () => $client->comments()->newerThan(100, function (): void {}), \RuntimeException::class, 'repeated a cursor');
+        $this->assertCount(count($cursors), $this->sent);
     }
 
     public function test_adding_a_comment_returns_the_comment_from_the_audit(): void

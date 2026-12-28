@@ -134,15 +134,19 @@ class ZendeskAttachmentsTest extends TestCase
         $this->assertCount(1, $mockHandler);
     }
 
-    public function test_fresh_url_throws_when_the_cursor_does_not_move(): void
+    /**
+     * @param  list<string>  $cursors
+     */
+    #[TestWith([['cursor-2', 'cursor-2']])]
+    #[TestWith([['cursor-2', 'cursor-3', 'cursor-2']])]
+    public function test_fresh_url_throws_when_zendesk_repeats_a_cursor(array $cursors): void
     {
-        $mockHandler = new MockHandler([
-            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
-            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
-            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
-        ]);
+        $mockHandler = new MockHandler(array_map(
+            fn (string $cursor): Response => $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => $cursor]),
+            [...$cursors, 'cursor-4'],
+        ));
 
-        $this->assertThrows(fn () => $this->createClient($mockHandler)->attachments()->freshUrl(123, 3), \RuntimeException::class, 'same cursor');
+        $this->assertThrows(fn () => $this->createClient($mockHandler)->attachments()->freshUrl(123, 3), \RuntimeException::class, 'repeated a cursor');
         $this->assertCount(1, $mockHandler);
     }
 

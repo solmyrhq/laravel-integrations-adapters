@@ -35,7 +35,7 @@ class ZendeskComments extends ZendeskResource
     {
         /** @var array<string, mixed> $params */
         $params = ['page[size]' => 100];
-        $cursor = null;
+        $usedCursors = [];
 
         do {
             $response = $this->integration
@@ -48,9 +48,10 @@ class ZendeskComments extends ZendeskResource
                 $callback($comment);
             }
 
-            $cursor = $response->meta->nextCursor($cursor);
+            $cursor = $response->meta->nextCursor($usedCursors);
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
+                $usedCursors[] = $cursor;
             }
         } while ($cursor !== null);
     }
@@ -89,7 +90,7 @@ class ZendeskComments extends ZendeskResource
 
         /** @var Collection<int, int> $ticketIds */
         $ticketIds = new Collection;
-        $cursor = null;
+        $usedCursors = [];
 
         do {
             $response = $this->integration
@@ -102,9 +103,10 @@ class ZendeskComments extends ZendeskResource
                 $ticketIds->push($ticket->id);
             }
 
-            $cursor = $response->meta->nextCursor($cursor);
+            $cursor = $response->meta->nextCursor($usedCursors);
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
+                $usedCursors[] = $cursor;
             }
         } while ($cursor !== null);
 
