@@ -8,6 +8,8 @@ use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
+use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 use Integrations\Adapters\Tests\TestCase;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentData;
@@ -15,10 +17,12 @@ use Integrations\Adapters\Zendesk\Data\ZendeskTicketData;
 use Integrations\Adapters\Zendesk\Data\ZendeskUserData;
 use Integrations\Adapters\Zendesk\ZendeskClient;
 use Integrations\Adapters\Zendesk\ZendeskProvider;
+use Integrations\Exceptions\IdempotencyConflict;
 use Integrations\Exceptions\SchemaDriftException;
 use Integrations\Models\Integration;
+use Integrations\Models\IntegrationRequest;
 use Integrations\Testing\CreatesIntegration;
-use Spatie\LaravelData\Support\Creation\ValidationStrategy;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Zendesk\API\HttpClient as ZendeskAPI;
 
 class ZendeskClientTest extends TestCase
@@ -536,10 +540,7 @@ class ZendeskClientTest extends TestCase
 
     public function test_adding_an_internal_note_uses_defaults_when_the_audit_has_no_metadata_or_channel(): void
     {
-        config([
-            'app.debug' => true,
-            'data.validation_strategy' => ValidationStrategy::OnlyRequests->value,
-        ]);
+        config(['app.debug' => true]);
 
         $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
             $this->jsonResponse(['audit' => [
@@ -592,6 +593,165 @@ class ZendeskClientTest extends TestCase
 
         $this->assertNull($client->comments()->add(123, 'Hello'));
         $this->assertNull($client->comments()->addInternalNote(123, 'Hello'));
+    }
+
+    public function test_listing_comments_accepts_missing_and_empty_metadata(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse([
+                'comments' => [
+                    $this->fakeComment(1),
+                    array_merge($this->fakeComment(2), ['metadata' => []]),
+                    array_merge($this->fakeComment(3), ['metadata' => new \stdClass]),
+                ],
+                'meta' => ['has_more' => false],
+            ]),
+        ])));
+
+        $metadata = [];
+        $client->comments()->list(123, function (ZendeskCommentData $comment) use (&$metadata): void {
+            $metadata[$comment->id] = $comment->metadata;
+        });
+
+        $this->assertSame([1 => [], 2 => [], 3 => []], $metadata);
+    }
+
+    public function test_listing_comments_refuses_metadata_that_is_not_an_array(): void
+    {
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse([
+                'comments' => [array_merge($this->fakeComment(1), ['metadata' => 'none'])],
+                'meta' => ['has_more' => false],
+            ]),
+        ])));
+
+        $this->expectException(SchemaDriftException::class);
+        $this->expectExceptionMessage('The comments.0.metadata field must be an array.');
+
+        $client->comments()->list(123, function (): void {});
+    }
+
+    public function test_adding_a_comment_reads_the_audit_that_zendesk_documents(): void
+    {
+        Exceptions::fake();
+
+        // Based on the "Show Audit" example in Zendesk's Ticket Audits reference.
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['audit' => [
+                'author_id' => 5246746,
+                'created_at' => '2011-09-25T22:35:44Z',
+                'events' => [[
+                    'attachments' => [],
+                    'body' => 'Hello',
+                    'html_body' => '<p>Hello</p>',
+                    'id' => 2127301148,
+                    'public' => false,
+                    'type' => 'Comment',
+                ]],
+                'id' => 2127301143,
+                'metadata' => ['custom' => new \stdClass],
+                'ticket_id' => 666,
+                'via' => ['channel' => 'web'],
+            ]]),
+        ])));
+
+        $comment = $client->comments()->addInternalNote(666, 'Hello');
+
+        $this->assertInstanceOf(ZendeskCommentData::class, $comment);
+        $this->assertSame(5246746, $comment->author_id);
+        $this->assertSame(2127301143, $comment->audit_id);
+        $this->assertSame('Hello', $comment->plain_body);
+        $this->assertSame('2011-09-25T22:35:44+00:00', $comment->created_at->toIso8601String());
+        Exceptions::assertNothingReported();
+    }
+
+    #[DataProvider('debugModes')]
+    public function test_a_posted_comment_is_returned_when_the_response_does_not_hydrate(bool $debug): void
+    {
+        config(['app.debug' => $debug]);
+        Exceptions::fake();
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['audit' => [
+                'id' => 77,
+                'author_id' => 9,
+                'created_at' => '2026-01-01T00:00:00Z',
+                'events' => [['id' => 500, 'type' => 'Comment', 'body' => 'Fish and chips', 'html_body' => null, 'attachments' => 'none']],
+            ]]),
+        ])));
+
+        $comment = $client->comments()->addInternalNote(123, 'Fish & chips', 'note:1');
+
+        $this->assertInstanceOf(ZendeskCommentData::class, $comment);
+        $this->assertSame(500, $comment->id);
+        $this->assertSame('Fish & chips', $comment->body);
+        $this->assertSame('Fish &amp; chips', $comment->html_body);
+        $this->assertSame('Fish & chips', $comment->plain_body);
+        $this->assertFalse($comment->public);
+        $this->assertSame(9, $comment->author_id);
+        $this->assertSame(77, $comment->audit_id);
+        $this->assertSame('2026-01-01T00:00:00+00:00', $comment->created_at->toIso8601String());
+        $this->assertCount(0, $comment->attachments);
+        $this->assertSame('api', $comment->via->channel);
+        $this->assertSame('Fish and chips', $comment->original['body'] ?? null);
+        $this->assertSame('none', $comment->original['attachments'] ?? null);
+        Exceptions::assertReported(SchemaDriftException::class);
+        Exceptions::assertReportedCount(1);
+        $this->assertTrue(IntegrationRequest::query()->sole()->response_success);
+
+        $this->expectException(IdempotencyConflict::class);
+        $client->comments()->addInternalNote(123, 'Fish & chips', 'note:1');
+    }
+
+    public function test_a_posted_comment_is_returned_when_the_audit_fields_have_the_wrong_type(): void
+    {
+        Exceptions::fake();
+        $this->freezeSecond();
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['audit' => [
+                'id' => 'audit',
+                'author_id' => 'author',
+                'created_at' => 'yesterday',
+                'events' => [['id' => 500, 'type' => 'Comment']],
+            ]]),
+        ])));
+
+        $comment = $client->comments()->add(123, 'Hello');
+
+        $this->assertInstanceOf(ZendeskCommentData::class, $comment);
+        $this->assertTrue($comment->public);
+        $this->assertSame(0, $comment->author_id);
+        $this->assertSame(0, $comment->audit_id);
+        $this->assertTrue($comment->created_at->equalTo(now()));
+        $this->assertSame('yesterday', $comment->original['created_at'] ?? null);
+    }
+
+    #[DataProvider('debugModes')]
+    public function test_a_posted_comment_that_the_response_does_not_identify_keeps_its_idempotency_key(bool $debug): void
+    {
+        config(['app.debug' => $debug]);
+        Log::spy();
+
+        $client = new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk(new MockHandler([
+            $this->jsonResponse(['audit' => ['id' => 77, 'events' => [['type' => 'Comment', 'body' => 'Hello']]]]),
+        ])));
+
+        $this->assertNull($client->comments()->add(123, 'Hello', 'comment:1'));
+        Log::shouldHaveReceived('warning')->withArgs(
+            static fn (string $message, array $context = []): bool => str_contains($message, 'does not identify') && $context === ['ticket_id' => 123],
+        );
+
+        $this->expectException(IdempotencyConflict::class);
+        $client->comments()->add(123, 'Hello', 'comment:1');
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function debugModes(): array
+    {
+        return ['debug mode' => [true], 'production' => [false]];
     }
 
     public function test_closing_and_reopening_a_ticket_return_ticket_data(): void

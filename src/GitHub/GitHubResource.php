@@ -17,6 +17,17 @@ abstract class GitHubResource
 {
     use HandlesErrors;
 
+    protected const array UNKNOWN_USER = [
+        'id' => 0,
+        'login' => '',
+        'node_id' => '',
+        'avatar_url' => '',
+        'url' => '',
+        'html_url' => '',
+        'type' => '',
+        'site_admin' => false,
+    ];
+
     public function __construct(
         protected readonly Integration $integration,
         protected readonly GitHubClient $client,

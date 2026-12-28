@@ -39,6 +39,7 @@ use Integrations\Contracts\HandlesWebhooks;
 use Integrations\Contracts\HasHealthCheck;
 use Integrations\Contracts\IdentifiesAuthenticatedUser;
 use Integrations\Contracts\IntegrationProvider;
+use Integrations\Data\AuthenticatedUser;
 use Integrations\Enums\FailureClass;
 use Integrations\Models\Integration;
 use Integrations\Testing\CreatesIntegration;
@@ -62,18 +63,37 @@ class PostmarkProviderTest extends TestCase
 
     public function test_authenticated_user_maps_the_postmark_server(): void
     {
+        $user = $this->authenticatedUserFor([
+            'ID' => 12345,
+            'Name' => 'Transactional',
+            'Color' => 'blue',
+            'ServerLink' => 'https://postmarkapp.com/servers/12345/streams',
+        ]);
+
+        $this->assertSame('12345', $user->id);
+        $this->assertNull($user->username);
+        $this->assertSame('Transactional', $user->name);
+        $this->assertNull($user->email);
+        $this->assertSame(12345, $user->raw['ID']);
+    }
+
+    public function test_authenticated_user_has_no_name_when_the_postmark_server_has_none(): void
+    {
+        $this->assertNull($this->authenticatedUserFor(['ID' => 12345])->name);
+    }
+
+    /**
+     * @param  array<string, mixed>  $server
+     */
+    private function authenticatedUserFor(array $server): AuthenticatedUser
+    {
         $integration = $this->createIntegration(
             providerKey: 'postmark',
             providerClass: PostmarkProvider::class,
             credentials: ['server_token' => 'srv-abc'],
         );
 
-        $json = (string) json_encode([
-            'ID' => 12345,
-            'Name' => 'Transactional',
-            'Color' => 'blue',
-            'ServerLink' => 'https://postmarkapp.com/servers/12345/streams',
-        ]);
+        $json = (string) json_encode($server);
 
         $sdk = new PostmarkSdkClient('srv-abc');
         $sdk->setClient(new GuzzleClient(['handler' => HandlerStack::create(new MockHandler([
@@ -91,13 +111,7 @@ class PostmarkProviderTest extends TestCase
             }
         };
 
-        $user = $provider->authenticatedUser($integration);
-
-        $this->assertSame('12345', $user->id);
-        $this->assertNull($user->username);
-        $this->assertSame('Transactional', $user->name);
-        $this->assertNull($user->email);
-        $this->assertSame(12345, $user->raw['ID']);
+        return $provider->authenticatedUser($integration);
     }
 
     public function test_classify_failure(): void

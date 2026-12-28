@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Integrations\Adapters\GitHub\Resources;
 
 use Github\HttpClient\Message\ResponseMediator;
+use Illuminate\Support\Facades\Log;
+use Integrations\Adapters\Concerns\ReadsWriteResponses;
 use Integrations\Adapters\GitHub\Data\GitHubCommentData;
 use Integrations\Adapters\GitHub\GitHubResource;
 use Integrations\RequestContext;
@@ -12,6 +14,8 @@ use RuntimeException;
 
 class GitHubComments extends GitHubResource
 {
+    use ReadsWriteResponses;
+
     /**
      * Get all comments for an issue.
      *
@@ -134,22 +138,43 @@ class GitHubComments extends GitHubResource
         return $comments;
     }
 
+    /**
+     * If GitHub accepts the comment but its response cannot be hydrated, this
+     * reports a `SchemaDriftException` and returns a comment with the response's
+     * ID, the text that was sent, an empty author and empty URLs. `original`
+     * holds the response. If the ID is missing or invalid, this logs a warning
+     * and returns null. Both cases keep the idempotency key.
+     */
     public function add(int $issueNumber, string $comment, ?string $idempotencyKey = null): ?GitHubCommentData
     {
-        return $this->executeWithErrorHandling(function () use ($issueNumber, $comment, $idempotencyKey): GitHubCommentData {
-            /** @var array<string, mixed> $response */
+        return $this->executeWithErrorHandling(function () use ($issueNumber, $comment, $idempotencyKey): ?GitHubCommentData {
             $response = $this->integration
                 ->at("repos/{$this->owner()}/{$this->repo()}/issues/{$issueNumber}/comments")
                 ->withData(['body' => $comment])
                 ->withIdempotencyKey($idempotencyKey)
-                ->post(function (RequestContext $ctx) use ($issueNumber, $comment): array {
+                ->post(function (RequestContext $ctx) use ($issueNumber, $comment): mixed {
                     $result = $this->getIssueApi()->comments()->create($this->owner(), $this->repo(), $issueNumber, ['body' => $comment]);
                     $this->reportGitHubMetadata($ctx);
 
                     return $result;
                 });
 
-            return GitHubCommentData::from($response);
+            $data = $this->dataFromWrite(GitHubCommentData::class, $response, identifiers: ['id'], fallbacks: [
+                'node_id' => '',
+                'url' => '',
+                'html_url' => '',
+                'issue_url' => '',
+                'body' => $comment,
+                'user' => self::UNKNOWN_USER,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            if ($data === null) {
+                Log::warning('GitHub accepted the comment, but its response does not identify it.', ['issue_number' => $issueNumber]);
+            }
+
+            return $data;
         });
     }
 }

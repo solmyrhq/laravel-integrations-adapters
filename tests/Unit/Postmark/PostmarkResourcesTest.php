@@ -9,10 +9,14 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Integrations\Adapters\Postmark\PostmarkClient;
 use Integrations\Adapters\Postmark\PostmarkProvider;
 use Integrations\Adapters\Tests\TestCase;
+use Integrations\Exceptions\IdempotencyConflict;
+use Integrations\Exceptions\SchemaDriftException;
 use Integrations\Models\IntegrationRequest;
 use Integrations\Testing\CreatesIntegration;
 use Postmark\PostmarkClient as PostmarkSdkClient;
@@ -75,6 +79,46 @@ class PostmarkResourcesTest extends TestCase
         $endpoint = $this->createClient()->webhookEndpoints()->create('https://app.example/hooks');
 
         $this->assertSame(7, $endpoint?->ID);
+    }
+
+    public function test_a_created_webhook_endpoint_is_returned_when_the_response_does_not_hydrate(): void
+    {
+        Exceptions::fake();
+        Http::preventStrayRequests();
+        Http::fake(['https://api.postmarkapp.com/webhooks' => Http::response(['ID' => 7, 'Url' => null, 'HttpHeaders' => 'none'])]);
+
+        $triggers = ['Open' => ['Enabled' => true]];
+        $endpoints = $this->createClient()->webhookEndpoints();
+        $endpoint = $endpoints->create('https://app.example/hooks', 'broadcasts', triggers: $triggers, idempotencyKey: 'hook:1');
+
+        $this->assertSame(7, $endpoint?->ID);
+        $this->assertSame('https://app.example/hooks', $endpoint->Url);
+        $this->assertSame('broadcasts', $endpoint->MessageStream);
+        $this->assertSame($triggers, $endpoint->Triggers);
+        $this->assertNull($endpoint->HttpHeaders);
+        $this->assertSame('none', $endpoint->original['HttpHeaders'] ?? null);
+        Exceptions::assertReported(SchemaDriftException::class);
+        Exceptions::assertReportedCount(1);
+
+        $this->expectException(IdempotencyConflict::class);
+        $endpoints->create('https://app.example/hooks', 'broadcasts', idempotencyKey: 'hook:1');
+    }
+
+    public function test_a_created_webhook_endpoint_that_the_response_does_not_identify_keeps_its_idempotency_key(): void
+    {
+        Log::spy();
+        Http::preventStrayRequests();
+        Http::fake(['https://api.postmarkapp.com/webhooks' => Http::response('')]);
+
+        $endpoints = $this->createClient()->webhookEndpoints();
+
+        $this->assertNull($endpoints->create('https://app.example/hooks', 'broadcasts', idempotencyKey: 'hook:1'));
+        Log::shouldHaveReceived('warning')->withArgs(
+            static fn (string $message, array $context = []): bool => str_contains($message, 'does not identify') && $context === ['message_stream' => 'broadcasts'],
+        );
+
+        $this->expectException(IdempotencyConflict::class);
+        $endpoints->create('https://app.example/hooks', idempotencyKey: 'hook:1');
     }
 
     private function createClient(Response ...$responses): PostmarkClient
