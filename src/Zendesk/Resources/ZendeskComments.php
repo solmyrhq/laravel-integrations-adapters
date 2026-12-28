@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Log;
 use Integrations\Adapters\Concerns\ReadsWriteResponses;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentData;
 use Integrations\Adapters\Zendesk\Data\ZendeskCommentPageResponse;
-use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdSearchResponse;
+use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdExportResponse;
 use Integrations\Adapters\Zendesk\ZendeskResource;
 use InvalidArgumentException;
 use stdClass;
@@ -35,6 +35,7 @@ class ZendeskComments extends ZendeskResource
     {
         /** @var array<string, mixed> $params */
         $params = ['page[size]' => 100];
+        $cursor = null;
 
         do {
             $response = $this->integration
@@ -47,7 +48,7 @@ class ZendeskComments extends ZendeskResource
                 $callback($comment);
             }
 
-            $cursor = $response->meta->nextCursor();
+            $cursor = $response->meta->nextCursor($cursor);
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
             }
@@ -88,11 +89,12 @@ class ZendeskComments extends ZendeskResource
 
         /** @var Collection<int, int> $ticketIds */
         $ticketIds = new Collection;
+        $cursor = null;
 
         do {
             $response = $this->integration
                 ->at('search/export')
-                ->as(ZendeskTicketIdSearchResponse::class)
+                ->as(ZendeskTicketIdExportResponse::class)
                 ->withData($params)
                 ->get(fn (): mixed => $this->exportSearch($params));
 
@@ -100,7 +102,7 @@ class ZendeskComments extends ZendeskResource
                 $ticketIds->push($ticket->id);
             }
 
-            $cursor = $response->meta->nextCursor();
+            $cursor = $response->meta->nextCursor($cursor);
             if ($cursor !== null) {
                 $params['page[after]'] = $cursor;
             }
@@ -229,8 +231,9 @@ class ZendeskComments extends ZendeskResource
 
         $commentArray['audit_id'] = $audit->id ?? $commentArray['audit_id'] ?? null;
         $auditAuthorId = $audit->author_id ?? null;
-        if ($auditAuthorId !== null) {
-            $commentArray['author_id'] ??= $auditAuthorId;
+        // The audit's author can be a different person, so a null author stays null.
+        if ($auditAuthorId !== null && ! array_key_exists('author_id', $commentArray)) {
+            $commentArray['author_id'] = $auditAuthorId;
         }
         $commentArray['created_at'] ??= $audit->created_at ?? null;
         $commentArray['plain_body'] ??= $commentArray['body'] ?? null;

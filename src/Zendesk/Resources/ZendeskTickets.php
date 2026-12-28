@@ -8,6 +8,7 @@ use Illuminate\Support\Collection;
 use Integrations\Adapters\Zendesk\Data\ZendeskIncrementalTicketResponse;
 use Integrations\Adapters\Zendesk\Data\ZendeskTicketData;
 use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdListResponse;
+use Integrations\Adapters\Zendesk\Data\ZendeskTicketIdSearchResponse;
 use Integrations\Adapters\Zendesk\Data\ZendeskTicketListResponse;
 use Integrations\Adapters\Zendesk\Data\ZendeskUserData;
 use Integrations\Adapters\Zendesk\Enums\ZendeskStatus;
@@ -151,8 +152,13 @@ class ZendeskTickets extends ZendeskResource
      *
      * Sends one request for every 100 IDs, including IDs that have no ticket.
      * If the newest ID is 1,000,000, a `$minId` of 0 takes about 10,000
-     * requests. Zendesk does not list archived tickets, so after the newest
-     * listed ticket this continues until a request finds no ticket.
+     * requests.
+     *
+     * Can miss an archived ticket that has a higher ID than every ticket Zendesk
+     * lists and comes after a gap of at least 100 IDs with no ticket. This
+     * happens if the ticket was imported with an old creation date or if
+     * Zendesk's search has not indexed it yet. A later call finds it once
+     * Zendesk lists a ticket with a higher ID.
      *
      * If a request fails, this throws. The callback has then received every
      * ticket from the earlier requests, so pass the highest ID it received as
@@ -166,7 +172,8 @@ class ZendeskTickets extends ZendeskResource
      */
     public function newerThan(int $minId, callable $callback): void
     {
-        $newestId = $this->newestListedTicketId();
+        // Zendesk does not list archived tickets, and new tickets can take a few minutes to appear in its search.
+        $newestId = max($this->newestListedTicketId(), $this->newestTicketIdInSearch());
         $lastId = max($minId, 0);
 
         do {
@@ -201,6 +208,23 @@ class ZendeskTickets extends ZendeskResource
             ->get(fn () => $this->sdk()->tickets()->findAll($params));
 
         return $response->tickets->first()->id ?? 0;
+    }
+
+    /**
+     * Returns 0 if the search finds no tickets.
+     */
+    private function newestTicketIdInSearch(): int
+    {
+        $query = 'type:ticket';
+        $params = ['sort_by' => 'created_at', 'sort_order' => 'desc', 'per_page' => 1];
+
+        $response = $this->integration
+            ->at('search.json')
+            ->as(ZendeskTicketIdSearchResponse::class)
+            ->withData(['query' => $query, ...$params])
+            ->get(fn () => $this->sdk()->search()->find($query, $params));
+
+        return $response->results->first()->id ?? 0;
     }
 
     /**

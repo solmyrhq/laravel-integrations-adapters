@@ -37,6 +37,7 @@ class ZendeskAttachments extends ZendeskResource
         return $this->executeWithErrorHandling(function () use ($ticketId, $attachmentId): ?string {
             /** @var array<string, mixed> $params */
             $params = ['page[size]' => 100];
+            $cursor = null;
 
             do {
                 $response = $this->fetchCommentPage($ticketId, $params);
@@ -46,7 +47,7 @@ class ZendeskAttachments extends ZendeskResource
                     return $url;
                 }
 
-                $cursor = $response->meta->nextCursor();
+                $cursor = $response->meta->nextCursor($cursor);
                 $params['page[after]'] = $cursor;
             } while ($cursor !== null);
 

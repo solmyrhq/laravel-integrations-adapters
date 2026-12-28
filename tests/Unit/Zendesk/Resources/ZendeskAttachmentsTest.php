@@ -4,21 +4,19 @@ declare(strict_types=1);
 
 namespace Integrations\Adapters\Tests\Unit\Zendesk\Resources;
 
-use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
+use Integrations\Adapters\Tests\Support\FakesZendesk;
 use Integrations\Adapters\Tests\Support\RecordsFetches;
 use Integrations\Adapters\Tests\TestCase;
 use Integrations\Adapters\Zendesk\ZendeskClient;
-use Integrations\Adapters\Zendesk\ZendeskProvider;
-use Integrations\Testing\CreatesIntegration;
-use Zendesk\API\HttpClient as ZendeskAPI;
+use PHPUnit\Framework\Attributes\TestWith;
 
 class ZendeskAttachmentsTest extends TestCase
 {
-    use CreatesIntegration;
+    use FakesZendesk;
     use RecordsFetches;
 
     private const string CONTENT_URL = 'https://acme.zendesk.com/attachments/token/abc/?name=log.txt';
@@ -33,16 +31,7 @@ class ZendeskAttachmentsTest extends TestCase
 
     private function createClient(MockHandler $mockHandler = new MockHandler): ZendeskClient
     {
-        $sdk = new ZendeskAPI('acme');
-        $sdk->setAuth('basic', ['username' => 'test@acme.com', 'token' => 'fake-token']);
-        $sdk->guzzle = new GuzzleClient(['handler' => HandlerStack::create($mockHandler)]);
-
-        return new ZendeskClient($this->createIntegration(
-            providerKey: 'zendesk',
-            providerClass: ZendeskProvider::class,
-            credentials: ['email' => 'test@acme.com', 'token' => 'fake-token'],
-            metadata: ['subdomain' => 'acme'],
-        ), $sdk);
+        return new ZendeskClient($this->createIntegrationModel(), $this->createMockSdk($mockHandler));
     }
 
     public function test_download_refuses_a_redirect_to_a_private_address(): void
@@ -117,6 +106,44 @@ class ZendeskAttachmentsTest extends TestCase
         $this->expectExceptionMessage('incomplete');
 
         $this->createClient($mockHandler)->attachments()->freshUrl(123, 3);
+    }
+
+    public function test_fresh_url_reports_an_incomplete_search_and_returns_null_outside_debug_mode(): void
+    {
+        config(['app.debug' => false]);
+        Exceptions::fake();
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => null]),
+        ]);
+
+        $this->assertNull($this->createClient($mockHandler)->attachments()->freshUrl(123, 3));
+
+        Exceptions::assertReported(fn (\RuntimeException $e): bool => str_contains($e->getMessage(), 'gave no cursor'));
+    }
+
+    #[TestWith([''])]
+    #[TestWith([' '])]
+    public function test_fresh_url_throws_when_the_cursor_for_the_next_page_is_blank(string $cursor): void
+    {
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => $cursor]),
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => $cursor]),
+        ]);
+
+        $this->assertThrows(fn () => $this->createClient($mockHandler)->attachments()->freshUrl(123, 3), \RuntimeException::class, 'gave no cursor');
+        $this->assertCount(1, $mockHandler);
+    }
+
+    public function test_fresh_url_throws_when_the_cursor_does_not_move(): void
+    {
+        $mockHandler = new MockHandler([
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
+            $this->commentPage(attachmentId: 1, meta: ['has_more' => true, 'after_cursor' => 'cursor-2']),
+        ]);
+
+        $this->assertThrows(fn () => $this->createClient($mockHandler)->attachments()->freshUrl(123, 3), \RuntimeException::class, 'same cursor');
+        $this->assertCount(1, $mockHandler);
     }
 
     /**

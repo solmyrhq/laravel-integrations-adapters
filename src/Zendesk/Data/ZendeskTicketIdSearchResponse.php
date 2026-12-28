@@ -9,8 +9,8 @@ use Spatie\LaravelData\Attributes\DataCollectionOf;
 use Spatie\LaravelData\Data;
 
 /**
- * One page of a ticket search. Reads only the IDs, so that an invalid value in
- * one ticket does not make the whole page fail.
+ * Reads only the IDs, so that an invalid value in one ticket does not make the
+ * whole search fail.
  */
 class ZendeskTicketIdSearchResponse extends Data
 {
@@ -20,6 +20,5 @@ class ZendeskTicketIdSearchResponse extends Data
     public function __construct(
         #[DataCollectionOf(ZendeskTicketIdData::class)]
         public readonly Collection $results,
-        public readonly ZendeskPaginationMeta $meta,
     ) {}
 }
