@@ -7,6 +7,7 @@ namespace Integrations\Adapters\Tests\Unit\Stripe;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Validator;
 use Integrations\Adapters\Stripe\Events\StripeWebhookReceived;
 use Integrations\Adapters\Stripe\StripeCredentials;
 use Integrations\Adapters\Stripe\StripeMetadata;
@@ -133,7 +134,28 @@ class StripeProviderTest extends TestCase
         $apiKeyRule = $rules['api_key'];
         $this->assertIsArray($apiKeyRule);
         $this->assertContains('required', $apiKeyRule);
-        $this->assertContains('starts_with:sk_live_,sk_test_', $apiKeyRule);
+    }
+
+    #[DataProvider('apiKeys')]
+    public function test_api_key_must_be_a_secret_key_of_one_account(string $apiKey, bool $accepted): void
+    {
+        $rules = ['api_key' => (new StripeProvider)->credentialRules()['api_key']];
+
+        $this->assertSame($accepted, Validator::make(['api_key' => $apiKey], $rules)->passes());
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function apiKeys(): iterable
+    {
+        yield 'live key with full access' => ['sk_live_abc', true];
+        yield 'test key with full access' => ['sk_test_abc', true];
+        yield 'live key with limited permissions' => ['rk_live_abc', true];
+        yield 'test key with limited permissions' => ['rk_test_abc', true];
+        yield 'publishable key' => ['pk_live_abc', false];
+        yield 'organization key' => ['sk_org_live_abc', false];
+        yield 'webhook secret' => ['whsec_abc', false];
     }
 
     public function test_metadata_rules_are_empty(): void

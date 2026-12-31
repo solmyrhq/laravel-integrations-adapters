@@ -79,7 +79,7 @@ class StripeProvider implements ClassifiesFailures, DeclaresRateLimit, HandlesWe
     public function credentialRules(): array
     {
         return [
-            'api_key' => ['required', 'string', 'starts_with:sk_live_,sk_test_'],
+            'api_key' => ['required', 'string', 'starts_with:sk_live_,sk_test_,rk_live_,rk_test_'],
             'webhook_secret' => ['required', 'string', 'starts_with:whsec_'],
             'publishable_key' => ['nullable', 'string', 'starts_with:pk_live_,pk_test_'],
         ];
