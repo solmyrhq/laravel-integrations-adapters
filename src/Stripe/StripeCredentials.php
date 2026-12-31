@@ -12,8 +12,8 @@ use Spatie\LaravelData\Data;
  * key is kept here for convenience (the browser uses it via an env var) so
  * that rotating it doesn't fragment across two systems.
  *
- * Live vs test mode is implicit in the key prefix (sk_live_... vs
- * sk_test_...); we don't store it separately.
+ * Live vs test mode is not stored separately because it is part of the API
+ * secret's prefix.
  */
 class StripeCredentials extends Data
 {
